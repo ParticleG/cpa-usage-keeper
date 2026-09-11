@@ -67,6 +67,7 @@ type OptionalProviders struct {
 	CredentialPriority     service.CredentialPriorityProvider
 	RequestLogs            service.RequestLogProvider
 	Models                 service.ModelsFetcher
+	Billing                service.BillingProvider
 	Status                 StatusRouteConfig
 }
 
@@ -125,6 +126,7 @@ func NewRouter(
 	var requestLogProvider service.RequestLogProvider
 	var modelsProvider service.ModelsFetcher
 	var rankingProvider RankingProvider
+	var billingProvider service.BillingProvider
 	var statusConfig StatusRouteConfig
 	if len(optionalProviders) > 0 {
 		usageIdentityProvider = optionalProviders[0].UsageIdentity
@@ -142,6 +144,7 @@ func NewRouter(
 		requestLogProvider = optionalProviders[0].RequestLogs
 		modelsProvider = optionalProviders[0].Models
 		rankingProvider = optionalProviders[0].Ranking
+		billingProvider = optionalProviders[0].Billing
 		statusConfig = optionalProviders[0].Status
 	}
 	authHandler.setCPAAPIKeyProvider(cpaAPIKeyProvider)
@@ -180,6 +183,7 @@ func NewRouter(
 	registerPricingRoutes(adminProtected, pricingProvider)
 	registerModelsRoutes(adminProtected, modelsProvider)
 	registerQuotaRoutes(adminProtected, quotaProvider)
+	registerBillingRoutes(adminProtected, billingProvider)
 
 	keyViewerProtected := apiV1.Group("")
 	keyViewerProtected.Use(authHandler.apiKeyViewerMiddleware())
