@@ -755,6 +755,7 @@ describe('UsagePage tab labels', () => {
       'credentials',
       'ai-provider',
       'models',
+      'billing',
       'settings',
     ]);
     expect(getUsageTabOptions(key => key, false).some(tab => tab.value === 'ranking')).toBe(false);

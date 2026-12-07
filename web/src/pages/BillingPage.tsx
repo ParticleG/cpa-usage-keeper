@@ -5,6 +5,7 @@ import type { BillingAccount, BillingBill, BillingExclusionCandidates, SaveBilli
 import { billingDraftFromBill, billingDraftRequest, billingDraftScope, billingSnapshotCSV, billingYuan, newBillingDraft, type BillingDraft } from '@/utils/billing';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
+import { FormField } from '@/components/ui/FormField';
 import { Input } from '@/components/ui/Input';
 import { Modal } from '@/components/ui/Modal';
 import { Select } from '@/components/ui/Select';
@@ -36,7 +37,6 @@ interface BillingPageProps {
 export function BillingPage({ active, onAuthRequired, refreshRef, onDownload }: BillingPageProps) {
   const { t, i18n } = useTranslation();
   const accountLabelId = useId();
-  const noteId = useId();
   const candidatesId = useId();
   const [accounts, setAccounts] = useState<BillingAccount[]>([]);
   const [accountsLoaded, setAccountsLoaded] = useState(false);
@@ -358,10 +358,9 @@ export function BillingPage({ active, onAuthRequired, refreshRef, onDownload }: 
                 <Input label={t('billing.start')} type="datetime-local" step="0.001" value={entry.draft.start} onChange={(event) => changeDraft('start', event.target.value)} disabled={locked} required />
                 <Input label={t('billing.end')} type="datetime-local" step="0.001" value={entry.draft.end} onChange={(event) => changeDraft('end', event.target.value)} disabled={locked} required />
               </div>
-              <div className="form-group">
-                <label htmlFor={noteId}>{t('billing.fee_note')}</label>
-                <textarea id={noteId} className={`input ${styles.noteInput}`} rows={3} value={entry.draft.feeNote} onChange={(event) => changeDraft('feeNote', event.target.value)} disabled={locked} />
-              </div>
+              <FormField as="label" label={t('billing.fee_note')}>
+                <textarea className={`input ${styles.noteInput}`} rows={3} value={entry.draft.feeNote} onChange={(event) => changeDraft('feeNote', event.target.value)} disabled={locked} />
+              </FormField>
               <p className={styles.hint}>{t('billing.window_hint')}</p>
               <p className={styles.hint}>{t('billing.snapshot_hint')}</p>
               <section className={styles.exclusions} aria-label={t('billing.exclusion_show')}>
