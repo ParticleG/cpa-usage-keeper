@@ -2,7 +2,7 @@ import { type AnalysisLatencyDiagnostics, type AnalysisResponse, type Credential
 import type { DeletePricingModelResponse, ModelPricingConfig, PricingErrorResponse, PricingFieldError, PricingModelOptionsResponse, PricingModelsResponse, PricingRecalculationOptions, PricingRecalculationTask, PricingSyncApplyRequest, PricingSyncApplyResponse, PricingSyncFetchResponse, SavePricingModelResponse, StartPricingRecalculationRequest, StartPricingRecalculationResponse, UsageIdentityModelsRange, UsageIdentityModelsResponse, UsageSubscriptionBillingInput, UsageSubscriptionBillingRenewResponse, UsageSubscriptionBillingSnapshot } from './types'
 import { isCPAMCEmbed } from '@/embed/cpamcEmbed'
 import { resolveUsageRequestRange } from '@/utils/usage/rangeQuery'
-import type { BillingAccount, BillingBill, SaveBillingBillRequest } from './billing'
+import type { BillingAccount, BillingBill, BillingExclusionCandidates, BillingScope, SaveBillingBillRequest } from './billing'
 
 export class ApiError extends Error {
   status: number
@@ -365,6 +365,16 @@ export async function fetchBillingBills(authIndex: string, signal?: AbortSignal)
   const response = await apiFetch(apiPath(`/billing/bills?${params}`), { signal, cache: 'no-store' })
   if (!response.ok) {
     await parseApiError(response, `Failed to load bills: ${response.status}`)
+  }
+  return response.json()
+}
+
+export async function fetchBillingExclusionCandidates(scope: BillingScope, afterId?: number, signal?: AbortSignal): Promise<BillingExclusionCandidates> {
+  const params = new URLSearchParams({ ...scope, cycle: String(scope.cycle) })
+  if (afterId !== undefined) params.set('after_id', String(afterId))
+  const response = await apiFetch(apiPath(`/billing/exclusion-candidates?${params}`), { signal, cache: 'no-store' })
+  if (!response.ok) {
+    await parseApiError(response, `Failed to load exclusion candidates: ${response.status}`)
   }
   return response.json()
 }

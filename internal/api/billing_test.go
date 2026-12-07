@@ -79,6 +79,7 @@ func TestBillingHTTPAdminIsolationAndFailClosedSnapshots(t *testing.T) {
 		return response
 	}
 	body := `{"auth_index":"account-http","cycle":1,"window_start":"2026-01-02T03:04:05Z","window_end":"2026-02-02T03:04:05Z","fee":"1.23","fee_note":"subscription"}`
+	candidatesPath := "/api/v1/billing/exclusion-candidates?auth_index=account-http&cycle=1&window_start=2026-01-02T03:04:05Z&window_end=2026-02-02T03:04:05Z"
 	response := call(http.MethodPut, "/api/v1/billing/bills", body, admin, true)
 	if response.Code != http.StatusOK {
 		t.Fatalf("save failed: %d %s", response.Code, response.Body.String())
@@ -97,6 +98,7 @@ func TestBillingHTTPAdminIsolationAndFailClosedSnapshots(t *testing.T) {
 	}{{"anonymous", "", 401}, {"key viewer", viewer, 403}} {
 		for _, route := range []struct{ method, path string }{
 			{http.MethodGet, "/api/v1/billing/accounts"}, {http.MethodGet, "/api/v1/billing/bills?auth_index=account-http"},
+			{http.MethodGet, candidatesPath},
 			{http.MethodPut, "/api/v1/billing/bills"}, {http.MethodDelete, billPath},
 		} {
 			denied := call(route.method, route.path, body, role.token, true)
@@ -125,6 +127,9 @@ func TestBillingHTTPAdminIsolationAndFailClosedSnapshots(t *testing.T) {
 	}{
 		{http.MethodGet, "/api/v1/billing/bills", "", 400},
 		{http.MethodGet, "/api/v1/billing/bills?auth_index=missing", "", 404},
+		{http.MethodGet, candidatesPath + "&after_id=0", "", 400},
+		{http.MethodGet, candidatesPath + "&after_id=1.5", "", 400},
+		{http.MethodGet, strings.Replace(candidatesPath, "cycle=1", "cycle=1.5", 1), "", 400},
 		{http.MethodPut, "/api/v1/billing/bills", strings.Replace(body, `"1.23"`, `1.23`, 1), 400},
 		{http.MethodPut, "/api/v1/billing/bills", strings.Replace(body, `"cycle":1`, `"cycle":1.5`, 1), 400},
 		{http.MethodPut, "/api/v1/billing/bills", strings.Replace(body, `"cycle":1`, `"cycle":2`, 1), 409},
@@ -145,11 +150,60 @@ func TestBillingHTTPAdminIsolationAndFailClosedSnapshots(t *testing.T) {
 	if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), `"code":"costs_busy"`) {
 		t.Fatalf("billing save bypassed cost recalculation gate: %d %s", response.Code, response.Body.String())
 	}
+	response = call(http.MethodGet, candidatesPath, "", admin, true)
+	if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), `"code":"costs_busy"`) {
+		t.Fatalf("billing candidates bypassed cost recalculation gate: %d %s", response.Code, response.Body.String())
+	}
 	response = call(http.MethodGet, "/api/v1/billing/bills?auth_index=account-http", "", admin, true)
 	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"total_cost_usd":1`) {
 		t.Fatalf("saved snapshot blocked during cost recalculation: %d %s", response.Code, response.Body.String())
 	}
 	resume()
+	response = call(http.MethodGet, candidatesPath, "", admin, true)
+	if response.Code != http.StatusOK || response.Body.String() != `{"events":[]}` {
+		t.Fatalf("empty candidates did not return an empty array without cursor: %d %s", response.Code, response.Body.String())
+	}
+	unknownSecret, unavailable := "custom-unknown-request-secret", false
+	candidate := entities.UsageEvent{AuthIndex: identity.Identity, APIGroupKey: unknownSecret, Model: "model " + secret + " " + unknownSecret,
+		Timestamp: start, Failed: true, TotalTokens: 10, CostUSD: &cost, CostAvailable: &unavailable, RequestID: "internal-private-request"}
+	if err := db.Create(&candidate).Error; err != nil {
+		t.Fatal(err)
+	}
+	response = call(http.MethodGet, candidatesPath, "", admin, true)
+	raw := response.Body.String()
+	if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("admin candidate request not served with no-store: %d", response.Code)
+	}
+	for _, private := range []string{secret, unknownSecret, candidate.RequestID, "api_group_key", "request_id"} {
+		if strings.Contains(raw, private) {
+			t.Fatal("candidate response leaked private data")
+		}
+	}
+	var candidates dto.BillingExclusionCandidatesPage
+	if err := json.Unmarshal(response.Body.Bytes(), &candidates); err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates.Events) != 1 || candidates.Events[0].ID != candidate.ID || !candidates.Events[0].Timestamp.Equal(start) ||
+		!candidates.Events[0].Failed || candidates.Events[0].TotalTokens != 10 || !strings.HasPrefix(candidates.Events[0].Model, "model ") ||
+		!strings.Contains(raw, `"cost_usd":null`) || candidates.NextCursor != 0 {
+		t.Fatal("candidate response did not match the selection wire contract")
+	}
+	if failed := call(http.MethodPut, "/api/v1/billing/bills", body, admin, true); failed.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("save silently discarded an unselected event: %d", failed.Code)
+	}
+	selectedBody := fmt.Sprintf(`%s,"excluded_event_ids":[%d]}`, strings.TrimSuffix(body, "}"), candidate.ID)
+	response = call(http.MethodPut, "/api/v1/billing/bills", selectedBody, admin, true)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), fmt.Sprintf(`"excluded_event_ids":[%d]`, candidate.ID)) {
+		t.Fatalf("explicit selections not saved: %d %s", response.Code, response.Body.String())
+	}
+	response = call(http.MethodPut, "/api/v1/billing/bills", body, admin, true)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), fmt.Sprintf(`"excluded_event_ids":[%d]`, candidate.ID)) {
+		t.Fatalf("omitted selections not retained: %d %s", response.Code, response.Body.String())
+	}
+	clearBody := strings.TrimSuffix(body, "}") + `,"excluded_event_ids":[]}`
+	if failed := call(http.MethodPut, "/api/v1/billing/bills", clearBody, admin, true); failed.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("explicit empty exclusions did not resume validating unmatched usage: %d", failed.Code)
+	}
 	if err := db.Model(&entities.UsageEvent{}).Where("id = ?", event.ID).UpdateColumn("cost_available", false).Error; err != nil {
 		t.Fatal(err)
 	}

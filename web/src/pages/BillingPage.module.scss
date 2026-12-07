@@ -90,6 +90,8 @@
 .form p { margin: 0; }
 .noteInput { min-height: 84px; resize: vertical; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.exclusions:not([hidden]) { display: grid; gap: 10px; min-width: 0; }
+.candidateCheck { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .notice { margin: 0; padding: 12px 16px; border: 1px solid var(--border-color); border-radius: 12px; background: var(--bg-secondary); }
 
 .summary, .boundaries {
@@ -123,6 +125,8 @@
   tbody th { font-weight: 500; }
   summary { cursor: pointer; }
 }
+
+.candidatesTable td:nth-child(3) { white-space: normal; overflow-wrap: anywhere; }
 
 .memberName { display: block; min-width: 90px; max-width: 240px; white-space: normal; overflow-wrap: anywhere; }
 .tokenDetails {

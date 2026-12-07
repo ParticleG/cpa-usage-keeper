@@ -38,6 +38,7 @@ export interface BillingBill {
   events: number;
   total_cost_usd: number;
   members: BillingMember[];
+  excluded_event_ids?: number[];
 }
 
 export interface SaveBillingBillRequest {
@@ -47,4 +48,21 @@ export interface SaveBillingBillRequest {
   window_end: string;
   fee: string;
   fee_note: string;
+  excluded_event_ids?: number[];
+}
+
+export type BillingScope = Pick<SaveBillingBillRequest, 'auth_index' | 'cycle' | 'window_start' | 'window_end'>;
+
+export interface BillingExclusionCandidate {
+  id: number;
+  timestamp: string;
+  model: string;
+  failed: boolean;
+  total_tokens: number;
+  cost_usd: number | null;
+}
+
+export interface BillingExclusionCandidates {
+  events: BillingExclusionCandidate[];
+  next_cursor?: number;
 }

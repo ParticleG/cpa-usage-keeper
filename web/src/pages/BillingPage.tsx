@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ApiError, deleteBillingBill, fetchBillingAccounts, fetchBillingBills, saveBillingBill } from '@/lib/api';
-import type { BillingAccount, BillingBill, SaveBillingBillRequest } from '@/lib/billing';
-import { billingDraftFromBill, billingDraftRequest, billingSnapshotCSV, billingYuan, newBillingDraft, type BillingDraft } from '@/utils/billing';
+import { ApiError, deleteBillingBill, fetchBillingAccounts, fetchBillingBills, fetchBillingExclusionCandidates, saveBillingBill } from '@/lib/api';
+import type { BillingAccount, BillingBill, BillingExclusionCandidates, SaveBillingBillRequest } from '@/lib/billing';
+import { billingDraftFromBill, billingDraftRequest, billingDraftScope, billingSnapshotCSV, billingYuan, newBillingDraft, type BillingDraft } from '@/utils/billing';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { Input } from '@/components/ui/Input';
@@ -15,8 +15,16 @@ type AccountBills = {
   draft: BillingDraft;
   editingId: number | null;
   snapshot: BillingBill | null;
+  excludedIds: ReadonlySet<number>;
 };
 type Confirmation = { kind: 'save'; request: SaveBillingBillRequest } | { kind: 'delete'; bill: BillingBill };
+type CandidatePage = {
+  cursors: (number | undefined)[];
+} & (
+  { status: 'loading' }
+  | { status: 'loaded'; result: BillingExclusionCandidates }
+  | { status: 'error'; message: string }
+);
 
 interface BillingPageProps {
   active: boolean;
@@ -29,6 +37,7 @@ export function BillingPage({ active, onAuthRequired, refreshRef, onDownload }: 
   const { t, i18n } = useTranslation();
   const accountLabelId = useId();
   const noteId = useId();
+  const candidatesId = useId();
   const [accounts, setAccounts] = useState<BillingAccount[]>([]);
   const [accountsLoaded, setAccountsLoaded] = useState(false);
   const [accountsLoading, setAccountsLoading] = useState(false);
@@ -40,14 +49,19 @@ export function BillingPage({ active, onAuthRequired, refreshRef, onDownload }: 
   const [notice, setNotice] = useState<{ authIndex: string; message: string } | null>(null);
   const [busy, setBusy] = useState<'save' | 'delete' | null>(null);
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+  const [candidatePage, setCandidatePage] = useState<CandidatePage | null>(null);
   const busyRef = useRef(false);
   const mountedRef = useRef(true);
   const loadedAccountsRef = useRef(new Set<string>());
   const accountsControllerRef = useRef<AbortController | null>(null);
   const billsControllerRef = useRef<AbortController | null>(null);
+  const candidatesControllerRef = useRef<AbortController | null>(null);
   const account = accounts.find((item) => item.auth_index === selected);
   const entry = Object.hasOwn(entries, selected) ? entries[selected] : undefined;
   const snapshot = entry?.snapshot;
+  const scope = entry ? billingDraftScope(selected, entry.draft) : null;
+  const savedCycle = entry?.editingId != null ? snapshot : entry?.bills.find((bill) => bill.cycle === Number(entry.draft.cycle));
+  const candidateResult = candidatePage?.status === 'loaded' ? candidatePage.result : null;
   const locked = busy !== null || confirmation !== null || accountsLoading || Boolean(selected && billsLoading === selected);
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const numberFormat = useMemo(() => new Intl.NumberFormat(i18n.language), [i18n.language]);
@@ -107,7 +121,7 @@ export function BillingPage({ active, onAuthRequired, refreshRef, onDownload }: 
         const first = bills[0];
         return { ...current, [authIndex]: existing
           ? { ...existing, bills }
-          : { bills, draft: first ? billingDraftFromBill(first) : newBillingDraft(target, bills), editingId: first?.id ?? null, snapshot: first ?? null } };
+          : { bills, draft: first ? billingDraftFromBill(first) : newBillingDraft(target, bills), editingId: first?.id ?? null, snapshot: first ?? null, excludedIds: new Set(first?.excluded_event_ids) } };
       });
     } catch (error) {
       if (!controller.signal.aborted && mountedRef.current) setBillError({ authIndex, message: errorMessage(error) });
@@ -125,6 +139,7 @@ export function BillingPage({ active, onAuthRequired, refreshRef, onDownload }: 
       mountedRef.current = false;
       accountsControllerRef.current?.abort();
       billsControllerRef.current?.abort();
+      candidatesControllerRef.current?.abort();
     };
   }, []);
 
@@ -146,22 +161,72 @@ export function BillingPage({ active, onAuthRequired, refreshRef, onDownload }: 
     return () => { if (refreshRef.current === refresh) refreshRef.current = null; };
   }, [account, confirmation, loadAccounts, loadBills, refreshRef]);
 
+  const closeCandidates = () => {
+    candidatesControllerRef.current?.abort();
+    setCandidatePage(null);
+  };
+
+  const loadCandidates = async (cursors: CandidatePage['cursors']) => {
+    if (!scope || locked) return;
+    candidatesControllerRef.current?.abort();
+    const controller = new AbortController();
+    candidatesControllerRef.current = controller;
+    setCandidatePage({ cursors, status: 'loading' });
+    try {
+      const result = await fetchBillingExclusionCandidates(scope, cursors.at(-1), controller.signal);
+      if (!controller.signal.aborted) setCandidatePage({ cursors, status: 'loaded', result });
+    } catch (error) {
+      if (!controller.signal.aborted) setCandidatePage({ cursors, status: 'error', message: errorMessage(error) });
+    } finally {
+      if (candidatesControllerRef.current === controller) candidatesControllerRef.current = null;
+    }
+  };
+
+  const selectExclusions = (ids: number[], checked: boolean) => {
+    if (locked) return;
+    setEntries((current) => {
+      const existing = current[selected];
+      const excludedIds = new Set(existing.excludedIds);
+      for (const id of ids) {
+        if (checked) excludedIds.add(id);
+        else excludedIds.delete(id);
+      }
+      return { ...current, [selected]: { ...existing, excludedIds } };
+    });
+    setNotice(null);
+  };
+
   const changeDraft = (field: keyof BillingDraft, value: string) => {
-    if (locked || !entry) return;
-    setEntries((current) => ({ ...current, [selected]: { ...current[selected], draft: { ...current[selected].draft, [field]: value } } }));
+    if (locked || !entry || value === entry.draft[field]) return;
+    const scopeChanged = field === 'cycle' || field === 'start' || field === 'end';
+    if (scopeChanged) closeCandidates();
+    setEntries((current) => {
+      const existing = current[selected];
+      return { ...current, [selected]: {
+        ...existing,
+        draft: { ...existing.draft, [field]: value },
+        excludedIds: scopeChanged ? new Set() : existing.excludedIds,
+      } };
+    });
     setNotice(null);
   };
 
   const selectBill = (bill: BillingBill) => {
     if (locked) return;
-    setEntries((current) => ({ ...current, [selected]: { ...current[selected], draft: billingDraftFromBill(bill), editingId: bill.id, snapshot: bill } }));
+    closeCandidates();
+    setEntries((current) => ({ ...current, [selected]: {
+      ...current[selected], draft: billingDraftFromBill(bill), editingId: bill.id, snapshot: bill, excludedIds: new Set(bill.excluded_event_ids),
+    } }));
     setBillError(null);
     setNotice(null);
   };
 
   const beginNewCycle = () => {
     if (locked || !entry || !account) return;
-    setEntries((current) => ({ ...current, [selected]: { ...current[selected], draft: newBillingDraft(account, current[selected].bills), editingId: null } }));
+    closeCandidates();
+    setEntries((current) => ({ ...current, [selected]: {
+      ...current[selected], draft: newBillingDraft(account, current[selected].bills), editingId: null, excludedIds: new Set(),
+    } }));
     setBillError(null);
     setNotice(null);
   };
@@ -177,10 +242,11 @@ export function BillingPage({ active, onAuthRequired, refreshRef, onDownload }: 
     try {
       const bill = await saveBillingBill(request);
       if (!mountedRef.current) return;
+      closeCandidates();
       loadedAccountsRef.current.add(request.auth_index);
       setEntries((current) => ({ ...current, [request.auth_index]: {
         bills: [bill, ...current[request.auth_index].bills.filter((item) => item.id !== bill.id && item.cycle !== bill.cycle)].sort((a, b) => b.cycle - a.cycle),
-        draft: billingDraftFromBill(bill), editingId: bill.id, snapshot: bill,
+        draft: billingDraftFromBill(bill), editingId: bill.id, snapshot: bill, excludedIds: new Set(bill.excluded_event_ids),
       } }));
       setNotice({ authIndex: request.auth_index, message: t('billing.saved') });
     } catch (error) {
@@ -199,7 +265,9 @@ export function BillingPage({ active, onAuthRequired, refreshRef, onDownload }: 
       setBillError({ authIndex: selected, message: t('billing.invalid_form') });
       return;
     }
-    if (entry.bills.some((bill) => bill.cycle === request.cycle) || entry.editingId !== null) setConfirmation({ kind: 'save', request });
+    // An existing cycle needs an explicit [] when the draft has cleared its saved exclusions.
+    if (entry.excludedIds.size > 0 || savedCycle) request.excluded_event_ids = [...entry.excludedIds].sort((a, b) => a - b);
+    if (savedCycle) setConfirmation({ kind: 'save', request });
     else void commitBill(request);
   };
 
@@ -215,6 +283,7 @@ export function BillingPage({ active, onAuthRequired, refreshRef, onDownload }: 
     try {
       await deleteBillingBill(bill.id);
       if (!mountedRef.current) return;
+      closeCandidates();
       setEntries((current) => {
         const existing = current[target.auth_index];
         const bills = existing.bills.filter((item) => item.id !== bill.id);
@@ -224,6 +293,7 @@ export function BillingPage({ active, onAuthRequired, refreshRef, onDownload }: 
           draft: next ? billingDraftFromBill(next) : newBillingDraft(target, bills),
           editingId: next?.id ?? null,
           snapshot: next ?? null,
+          excludedIds: new Set(next?.excluded_event_ids),
         } };
       });
       setNotice({ authIndex: target.auth_index, message: t('billing.deleted') });
@@ -236,7 +306,7 @@ export function BillingPage({ active, onAuthRequired, refreshRef, onDownload }: 
   };
 
   if (!active) return null;
-  const existingCycle = entry && (entry.editingId !== null || entry.bills.some((bill) => bill.cycle === Number(entry.draft.cycle)));
+  const pageIds = candidateResult?.events.map(({ id }) => id) ?? [];
   const currentError = billError?.authIndex === selected ? billError.message : '';
 
   return (
@@ -253,7 +323,7 @@ export function BillingPage({ active, onAuthRequired, refreshRef, onDownload }: 
           <Select
             value={selected}
             options={accounts.map((item) => ({ value: item.auth_index, label: `${item.alias || item.name || item.auth_index}${item.plan ? ` · ${item.plan}` : ''} · ${item.auth_index}` }))}
-            onChange={(value) => { if (!busyRef.current && !confirmation && !accountsLoading) { setSelected(value); setNotice(null); } }}
+            onChange={(value) => { if (!busyRef.current && !confirmation && !accountsLoading) { closeCandidates(); setSelected(value); setNotice(null); } }}
             placeholder={accountsLoading ? t('common.loading') : t('billing.select_account')}
             ariaLabelledBy={accountLabelId}
             disabled={busy !== null || confirmation !== null || accountsLoading || accounts.length === 0}
@@ -294,8 +364,69 @@ export function BillingPage({ active, onAuthRequired, refreshRef, onDownload }: 
               </div>
               <p className={styles.hint}>{t('billing.window_hint')}</p>
               <p className={styles.hint}>{t('billing.snapshot_hint')}</p>
+              <section className={styles.exclusions} aria-label={t('billing.exclusion_show')}>
+                <p className={styles.hint}>{t('billing.exclusion_hint')}</p>
+                <p role="status">{t('billing.exclusion_counts', {
+                  selected: numberFormat.format(entry.excludedIds.size),
+                  saved: numberFormat.format(savedCycle?.excluded_event_ids?.length ?? 0),
+                })}</p>
+                <div className={styles.actions}>
+                  <Button type="button" variant="secondary" disabled={locked || !scope} aria-expanded={candidatePage !== null} aria-controls={candidatesId}
+                    onClick={() => candidatePage ? closeCandidates() : void loadCandidates([undefined])}>
+                    {t(candidatePage ? 'billing.exclusion_hide' : 'billing.exclusion_show')}
+                  </Button>
+                  {entry.excludedIds.size > 0 && <Button type="button" variant="secondary" disabled={locked} onClick={() => selectExclusions([...entry.excludedIds], false)}>
+                    {t('billing.exclusion_clear_all')}
+                  </Button>}
+                </div>
+                {!scope && <p className={styles.hint}>{t('billing.exclusion_scope')}</p>}
+                <div id={candidatesId} className={styles.exclusions} hidden={!candidatePage}>
+                  {candidatePage && <>
+                    {candidatePage.status === 'loading' && <p role="status">{t('common.loading')}</p>}
+                    {candidatePage.status === 'error' && <div className="error-box" role="alert">{t('billing.exclusion_load_failed', { message: candidatePage.message })}</div>}
+                    {candidateResult && (pageIds.length === 0 ? <p className={styles.hint}>{t('billing.exclusion_empty')}</p> : <>
+                      <div className={styles.actions}>
+                        <Button type="button" variant="secondary" disabled={locked || pageIds.every((id) => entry.excludedIds.has(id))} onClick={() => selectExclusions(pageIds, true)}>{t('billing.exclusion_select_page')}</Button>
+                        <Button type="button" variant="secondary" disabled={locked || !pageIds.some((id) => entry.excludedIds.has(id))} onClick={() => selectExclusions(pageIds, false)}>{t('billing.exclusion_clear_page')}</Button>
+                      </div>
+                      <div className={styles.tableScroll} role="region" aria-label={t('billing.exclusion_show')} tabIndex={0}>
+                        <table className={`${styles.table} ${styles.candidatesTable}`}>
+                          <thead><tr>
+                            <th scope="col">{t('billing.exclusion_event_id')}</th>
+                            <th scope="col">{t('billing.exclusion_timestamp')}</th>
+                            <th scope="col">{t('billing.exclusion_model')}</th>
+                            <th scope="col">{t('billing.exclusion_status')}</th>
+                            <th scope="col">{t('billing.exclusion_tokens')}</th>
+                            <th scope="col">{t('billing.cost')}</th>
+                          </tr></thead>
+                          <tbody>{candidateResult.events.map((event) => <tr key={event.id}>
+                            <th scope="row"><label className={styles.candidateCheck}>
+                              <input type="checkbox" aria-label={t('billing.exclusion_select', { id: event.id })} checked={entry.excludedIds.has(event.id)} disabled={locked}
+                                onChange={(change) => selectExclusions([event.id], change.target.checked)} />
+                              #{event.id}
+                            </label></th>
+                            <td><time dateTime={event.timestamp}>{dateFormat.format(new Date(event.timestamp))}</time></td>
+                            <td>{event.model || '—'}</td>
+                            <td>{t(event.failed ? 'billing.failure' : 'billing.success')}</td>
+                            <td>{numberFormat.format(event.total_tokens)}</td>
+                            <td>{event.cost_usd === null ? '—' : costFormat.format(event.cost_usd)}</td>
+                          </tr>)}</tbody>
+                        </table>
+                      </div>
+                    </>)}
+                    {(candidatePage.cursors.length > 1 || candidateResult?.next_cursor !== undefined || candidatePage.status === 'error') && <div className={styles.actions}>
+                      <Button type="button" variant="secondary" disabled={locked || candidatePage.status === 'loading' || candidatePage.cursors.length < 2}
+                        onClick={() => void loadCandidates(candidatePage.cursors.slice(0, -1))}>{t('billing.exclusion_previous')}</Button>
+                      {candidatePage.status === 'error'
+                        ? <Button type="button" variant="secondary" disabled={locked} onClick={() => void loadCandidates(candidatePage.cursors)}>{t('common.retry')}</Button>
+                        : <Button type="button" variant="secondary" disabled={locked || candidateResult?.next_cursor === undefined}
+                          onClick={() => void loadCandidates([...candidatePage.cursors, candidateResult?.next_cursor])}>{t('billing.exclusion_next')}</Button>}
+                    </div>}
+                  </>}
+                </div>
+              </section>
               <div className={styles.actions}>
-                <Button type="submit" disabled={locked} loading={busy === 'save'}>{existingCycle ? t('billing.recalculate_save') : t('billing.save')}</Button>
+                <Button type="submit" disabled={locked} loading={busy === 'save'}>{savedCycle ? t('billing.recalculate_save') : t('billing.save')}</Button>
                 {entry.editingId !== null && <Button type="button" variant="secondary" disabled={locked} onClick={beginNewCycle}>{t('billing.new_cycle')}</Button>}
               </div>
             </form>
@@ -316,6 +447,7 @@ export function BillingPage({ active, onAuthRequired, refreshRef, onDownload }: 
             <div><dt>{t('billing.fee')}</dt><dd className={styles.amount}>CNY {billingYuan(snapshot.fee_cents)}</dd></div>
             <div><dt>{t('billing.cost')}</dt><dd>{costFormat.format(snapshot.total_cost_usd)}</dd></div>
             <div><dt>{t('billing.requests')}</dt><dd>{numberFormat.format(snapshot.events)}</dd></div>
+            <div><dt>{t('billing.exclusion_saved')}</dt><dd>{numberFormat.format(snapshot.excluded_event_ids?.length ?? 0)}</dd></div>
             <div><dt>{t('billing.calculated_at')}</dt><dd><time dateTime={snapshot.calculated_at}>{dateFormat.format(new Date(snapshot.calculated_at))}</time></dd></div>
           </dl>
           <dl className={styles.boundaries}>

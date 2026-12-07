@@ -41,9 +41,24 @@ func ListLatestBillingBills(db *gorm.DB) ([]entities.BillingBill, error) {
 	return rows, err
 }
 
-// SaveBillingBillSnapshot requires the caller's transaction to include the usage
-// read and calculation. Overlap validation and replacement share that snapshot.
-func SaveBillingBillSnapshot(tx *gorm.DB, authIndices []string, row *entities.BillingBill) error {
+// FindBillingBillForCycle finds the existing snapshot across linked credentials.
+func FindBillingBillForCycle(tx *gorm.DB, authIndices []string, cycle int64) (*entities.BillingBill, error) {
+	var rows []entities.BillingBill
+	if err := tx.Where("auth_index IN ? AND cycle = ?", authIndices, cycle).Limit(2).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	if len(rows) > 1 {
+		return nil, fmt.Errorf("%w: linked credentials have multiple saved bills for cycle %d", ErrBillingOverlap, cycle)
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	return &rows[0], nil
+}
+
+// SaveBillingBillSnapshot requires the caller's transaction to include the existing
+// cycle lookup and usage calculation. Overlap validation and replacement share it.
+func SaveBillingBillSnapshot(tx *gorm.DB, authIndices []string, existing, row *entities.BillingBill) error {
 	var overlaps int64
 	if err := tx.Model(&entities.BillingBill{}).
 		Where("auth_index IN ? AND cycle <> ? AND window_start < ? AND window_end > ?",
@@ -53,16 +68,9 @@ func SaveBillingBillSnapshot(tx *gorm.DB, authIndices []string, row *entities.Bi
 	if overlaps != 0 {
 		return ErrBillingOverlap
 	}
-	var existing []entities.BillingBill
-	if err := tx.Where("auth_index IN ? AND cycle = ?", authIndices, row.Cycle).Find(&existing).Error; err != nil {
-		return err
-	}
-	if len(existing) > 1 {
-		return fmt.Errorf("%w: linked credentials have multiple saved bills for cycle %d", ErrBillingOverlap, row.Cycle)
-	}
-	if len(existing) == 1 {
-		row.ID, row.AuthIndex = existing[0].ID, existing[0].AuthIndex
-		return tx.Model(&existing[0]).Select("window_start", "window_end", "snapshot_json").Updates(row).Error
+	if existing != nil {
+		row.ID, row.AuthIndex = existing.ID, existing.AuthIndex
+		return tx.Model(existing).Select("window_start", "window_end", "snapshot_json").Updates(row).Error
 	}
 	return tx.Create(row).Error
 }
@@ -86,25 +94,41 @@ func DeleteBillingBill(db *gorm.DB, id int64) error {
 // The caller holds one transaction across both hot and archive reads. Archive
 // IDs are copied from hot IDs; hot wins if an ID exists in both tables.
 func StreamBillingUsage(tx *gorm.DB, authIndices []string, start, end time.Time, visit func(entities.UsageEvent) error) error {
-	lower := start.UTC().Add(-24 * time.Hour).Format("2006-01-02")
-	upper := end.UTC().Add(24*time.Hour).Format("2006-01-02") + "z"
-	if end.UTC().Add(24*time.Hour).Year() > 9999 {
-		upper = ":" // sorts after every four-digit RFC3339 year
-	}
+	hot, archive := billingUsageQueries(tx, authIndices, start, end)
 	const columns = `id, api_group_key, timestamp, failed, input_tokens, output_tokens,
 		reasoning_tokens, cache_read_tokens, total_tokens, cost_usd, cost_available`
-	for _, table := range []string{"usage_events", "usage_events_archive"} {
-		query := tx.Table(table).Select(columns).
-			Where("auth_index IN ? AND timestamp >= ? AND timestamp < ?", authIndices, lower, upper).
-			Order("timestamp asc, id asc")
-		if table == "usage_events_archive" {
-			query = query.Where("NOT EXISTS (SELECT 1 FROM usage_events hot WHERE hot.id = usage_events_archive.id)")
-		}
+	for _, source := range []*gorm.DB{hot, archive} {
+		query := source.Select(columns).Order("timestamp asc, id asc")
 		if err := streamBillingRows(tx, query, start, end, visit); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// StreamBillingUsageByID visits events in global ID order, so callers can filter
+// exact billing candidates and stop after a full page across both stores.
+func StreamBillingUsageByID(tx *gorm.DB, authIndices []string, start, end time.Time, afterID int64, visit func(entities.UsageEvent) error) error {
+	hot, archive := billingUsageQueries(tx, authIndices, start, end)
+	const columns = "id, api_group_key, timestamp, model, failed, total_tokens, cost_usd, cost_available"
+	query := tx.Raw("? UNION ALL ? ORDER BY id ASC",
+		hot.Select(columns).Where("id > ?", afterID),
+		archive.Select(columns).Where("id > ?", afterID))
+	return streamBillingRows(tx, query, start, end, visit)
+}
+
+func billingUsageQueries(tx *gorm.DB, authIndices []string, start, end time.Time) (hot, archive *gorm.DB) {
+	lower := start.UTC().Add(-24 * time.Hour).Format("2006-01-02")
+	upperTime := end.UTC().Add(24 * time.Hour)
+	upper := upperTime.Format("2006-01-02") + "z"
+	if upperTime.Year() > 9999 {
+		upper = ":" // sorts after every four-digit RFC3339 year
+	}
+	args := []any{authIndices, lower, upper}
+	const scope = "auth_index IN ? AND timestamp >= ? AND timestamp < ?"
+	return tx.Table("usage_events").Where(scope, args...),
+		tx.Table("usage_events_archive").Where(scope, args...).
+			Where("NOT EXISTS (SELECT 1 FROM usage_events hot WHERE hot.id = usage_events_archive.id)")
 }
 
 func streamBillingRows(tx, query *gorm.DB, start, end time.Time, visit func(entities.UsageEvent) error) error {

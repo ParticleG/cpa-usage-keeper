@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/big"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,6 +37,7 @@ const billingMaxSafeInteger int64 = 9_007_199_254_740_991
 type BillingProvider interface {
 	ListBillingAccounts(context.Context) ([]dto.BillingAccount, error)
 	ListBillingBills(context.Context, string) ([]dto.BillingBill, error)
+	ListBillingExclusionCandidates(context.Context, dto.BillingExclusionCandidatesRequest) (dto.BillingExclusionCandidatesPage, error)
 	SaveBillingBill(context.Context, dto.SaveBillingBillRequest) (dto.BillingBill, error)
 	DeleteBillingBill(context.Context, int64) error
 }
@@ -167,10 +169,89 @@ func (s *billingService) ListBillingBills(ctx context.Context, authIndex string)
 	return bills, err
 }
 
+func (s *billingService) ListBillingExclusionCandidates(ctx context.Context, request dto.BillingExclusionCandidatesRequest) (dto.BillingExclusionCandidatesPage, error) {
+	const pageSize = 100
+	start, end, err := validateBillingWindow(request.AuthIndex, request.Cycle, request.WindowStart, request.WindowEnd)
+	if err != nil {
+		return dto.BillingExclusionCandidatesPage{}, err
+	}
+	var afterID int64
+	if request.AfterID != nil {
+		afterID = *request.AfterID
+		if !validBillingEventID(afterID) {
+			return dto.BillingExclusionCandidatesPage{}, fmt.Errorf("%w: after_id must be a positive safe integer", ErrBillingInvalidInput)
+		}
+	}
+	page := dto.BillingExclusionCandidatesPage{Events: make([]dto.BillingExclusionEvent, 0, pageSize)}
+	pageFull := errors.New("billing exclusion candidate page full")
+	err = s.db.WithContext(ctx).Clauses(dbresolver.Read).Transaction(func(tx *gorm.DB) error {
+		groups, err := loadBillingAccountGroups(tx)
+		if err != nil {
+			return err
+		}
+		group := groups[request.AuthIndex]
+		if group == nil {
+			return gorm.ErrRecordNotFound
+		}
+		_, saved, err := loadBillingCycle(tx, group.authIndices, request.Cycle)
+		if err != nil {
+			return err
+		}
+		savedIDs := billingEventIDSet(saved)
+		keys, err := repository.ListBillingAPIKeys(tx)
+		if err != nil {
+			return err
+		}
+		byKey := billingKeysByValue(keys)
+		redact := billingRedactor(keys)
+		err = repository.StreamBillingUsageByID(tx, group.authIndices, start, end, afterID, func(event entities.UsageEvent) error {
+			if _, saved := savedIDs[event.ID]; !saved {
+				if _, known := byKey[event.APIGroupKey]; known {
+					return nil
+				}
+			}
+			if len(page.Events) == pageSize {
+				page.NextCursor = page.Events[pageSize-1].ID
+				return pageFull
+			}
+			model := redact(event.Model)
+			if event.APIGroupKey != "" {
+				model = strings.ReplaceAll(model, event.APIGroupKey, helper.RedactSensitiveValue(event.APIGroupKey))
+			}
+			var cost *float64
+			if event.CostUSD != nil && event.CostAvailable != nil && *event.CostAvailable &&
+				!math.IsNaN(*event.CostUSD) && !math.IsInf(*event.CostUSD, 0) && *event.CostUSD >= 0 {
+				cost = event.CostUSD
+			}
+			page.Events = append(page.Events, dto.BillingExclusionEvent{
+				ID: event.ID, Timestamp: event.Timestamp.UTC(), Model: model,
+				Failed: event.Failed, TotalTokens: event.TotalTokens, CostUSD: cost,
+			})
+			return nil
+		})
+		if errors.Is(err, pageFull) {
+			return nil
+		}
+		return err
+	})
+	return page, err
+}
+
 func (s *billingService) SaveBillingBill(ctx context.Context, request dto.SaveBillingBillRequest) (dto.BillingBill, error) {
 	start, end, fee, err := validateBillingRequest(request)
 	if err != nil {
 		return dto.BillingBill{}, err
+	}
+	excluded := slices.Clone(request.ExcludedEventIDs)
+	for _, id := range excluded {
+		if !validBillingEventID(id) {
+			return dto.BillingBill{}, fmt.Errorf("%w: excluded_event_ids must contain positive safe integer event IDs", ErrBillingInvalidInput)
+		}
+	}
+	slices.Sort(excluded)
+	excluded = slices.Compact(excluded)
+	if len(excluded) == 0 {
+		excluded = nil
 	}
 	var bill dto.BillingBill
 	err = s.db.WithContext(ctx).Clauses(dbresolver.Write).Transaction(func(tx *gorm.DB) error {
@@ -182,13 +263,21 @@ func (s *billingService) SaveBillingBill(ctx context.Context, request dto.SaveBi
 		if group == nil {
 			return gorm.ErrRecordNotFound
 		}
+		existing, saved, err := loadBillingCycle(tx, group.authIndices, request.Cycle)
+		if err != nil {
+			return err
+		}
+		selected := excluded
+		if request.ExcludedEventIDs == nil {
+			selected = saved
+		}
 		keys, err := repository.ListBillingAPIKeys(tx)
 		if err != nil {
 			return err
 		}
 		redact := billingRedactor(keys)
 		account := billingAccount(group.identity, redact)
-		members, events, total, err := calculateBillingUsage(tx, keys, redact, group.authIndices, start, end, fee)
+		members, events, total, err := calculateBillingUsage(tx, keys, redact, group.authIndices, start, end, fee, selected, saved)
 		if err != nil {
 			return err
 		}
@@ -198,6 +287,7 @@ func (s *billingService) SaveBillingBill(ctx context.Context, request dto.SaveBi
 				Account: account.Name, Alias: account.Alias, Plan: account.Plan,
 				FeeCents: fee, FeeNote: redact(request.FeeNote), CalculatedAt: time.Now().UTC(),
 				Events: events, TotalCostUSD: total, Members: members,
+				ExcludedEventIDs: selected,
 			},
 		}
 		payload, err := json.Marshal(bill.BillingSnapshot)
@@ -209,7 +299,7 @@ func (s *billingService) SaveBillingBill(ctx context.Context, request dto.SaveBi
 			WindowStart: timeutil.FormatSortableStorageTime(start), WindowEnd: timeutil.FormatSortableStorageTime(end),
 			SnapshotJSON: string(payload),
 		}
-		if err := repository.SaveBillingBillSnapshot(tx, group.authIndices, &row); err != nil {
+		if err := repository.SaveBillingBillSnapshot(tx, group.authIndices, existing, &row); err != nil {
 			return err
 		}
 		bill.ID, bill.AuthIndex = row.ID, row.AuthIndex
@@ -229,23 +319,12 @@ func (s *billingService) DeleteBillingBill(ctx context.Context, id int64) error 
 }
 
 func validateBillingRequest(request dto.SaveBillingBillRequest) (time.Time, time.Time, int64, error) {
+	start, end, err := validateBillingWindow(request.AuthIndex, request.Cycle, request.WindowStart, request.WindowEnd)
+	if err != nil {
+		return time.Time{}, time.Time{}, 0, err
+	}
 	invalid := func(message string) (time.Time, time.Time, int64, error) {
 		return time.Time{}, time.Time{}, 0, fmt.Errorf("%w: %s", ErrBillingInvalidInput, message)
-	}
-	if strings.TrimSpace(request.AuthIndex) == "" || request.Cycle <= 0 || request.Cycle > billingMaxSafeInteger {
-		return invalid("auth_index and a positive safe integer cycle are required")
-	}
-	if !billingTimePattern.MatchString(request.WindowStart) || !billingTimePattern.MatchString(request.WindowEnd) {
-		return invalid("window timestamps must be RFC3339 with seconds and timezone")
-	}
-	start, startErr := time.Parse(time.RFC3339Nano, request.WindowStart)
-	end, endErr := time.Parse(time.RFC3339Nano, request.WindowEnd)
-	if startErr != nil || endErr != nil || !start.Before(end) {
-		return invalid("window_end must be after a valid window_start (exclusive end)")
-	}
-	start, end = start.UTC(), end.UTC()
-	if start.Year() < 0 || end.Year() > 9999 {
-		return invalid("window is outside the RFC3339 UTC range")
 	}
 	if !billingFeePattern.MatchString(request.Fee) {
 		return invalid("fee must be a positive yuan decimal with at most two decimal places")
@@ -270,6 +349,52 @@ func validateBillingRequest(request dto.SaveBillingBillRequest) (time.Time, time
 	return start, end, cents, nil
 }
 
+func validateBillingWindow(authIndex string, cycle int64, windowStart, windowEnd string) (time.Time, time.Time, error) {
+	invalid := func(message string) (time.Time, time.Time, error) {
+		return time.Time{}, time.Time{}, fmt.Errorf("%w: %s", ErrBillingInvalidInput, message)
+	}
+	if strings.TrimSpace(authIndex) == "" || cycle <= 0 || cycle > billingMaxSafeInteger {
+		return invalid("auth_index and a positive safe integer cycle are required")
+	}
+	if !billingTimePattern.MatchString(windowStart) || !billingTimePattern.MatchString(windowEnd) {
+		return invalid("window timestamps must be RFC3339 with seconds and timezone")
+	}
+	start, startErr := time.Parse(time.RFC3339Nano, windowStart)
+	end, endErr := time.Parse(time.RFC3339Nano, windowEnd)
+	if startErr != nil || endErr != nil || !start.Before(end) {
+		return invalid("window_end must be after a valid window_start (exclusive end)")
+	}
+	start, end = start.UTC(), end.UTC()
+	if start.Year() < 0 || end.Year() > 9999 {
+		return invalid("window is outside the RFC3339 UTC range")
+	}
+	return start, end, nil
+}
+
+func loadBillingCycle(tx *gorm.DB, authIndices []string, cycle int64) (*entities.BillingBill, []int64, error) {
+	existing, err := repository.FindBillingBillForCycle(tx, authIndices, cycle)
+	if err != nil || existing == nil {
+		return nil, nil, err
+	}
+	bill, err := decodeBillingBill(*existing)
+	if err != nil {
+		return nil, nil, err
+	}
+	return existing, bill.ExcludedEventIDs, nil
+}
+
+func validBillingEventID(id int64) bool {
+	return id > 0 && id <= billingMaxSafeInteger
+}
+
+func billingEventIDSet(ids []int64) map[int64]struct{} {
+	set := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		set[id] = struct{}{}
+	}
+	return set
+}
+
 func decodeBillingBill(row entities.BillingBill) (dto.BillingBill, error) {
 	bill := dto.BillingBill{ID: row.ID, AuthIndex: row.AuthIndex, Cycle: row.Cycle}
 	var err error
@@ -283,6 +408,11 @@ func decodeBillingBill(row entities.BillingBill) (dto.BillingBill, error) {
 	}
 	if err := json.Unmarshal([]byte(row.SnapshotJSON), &bill.BillingSnapshot); err != nil {
 		return dto.BillingBill{}, fmt.Errorf("decode billing snapshot: %w", err)
+	}
+	for _, id := range bill.ExcludedEventIDs {
+		if !validBillingEventID(id) {
+			return dto.BillingBill{}, errors.New("decode billing snapshot: invalid excluded event ID")
+		}
 	}
 	return bill, nil
 }
@@ -332,16 +462,24 @@ type billingAccumulator struct {
 	costUnits    int64
 }
 
-func calculateBillingUsage(tx *gorm.DB, keys []entities.CPAAPIKey, redact func(string) string, authIndices []string, start, end time.Time, fee int64) ([]dto.BillingMember, int64, float64, error) {
+func billingKeysByValue(keys []entities.CPAAPIKey) map[string]entities.CPAAPIKey {
 	byKey := make(map[string]entities.CPAAPIKey, len(keys))
 	for _, key := range keys {
-		byKey[key.APIKey] = key
+		if key.APIKey != "" {
+			byKey[key.APIKey] = key
+		}
 	}
+	return byKey
+}
+
+func calculateBillingUsage(tx *gorm.DB, keys []entities.CPAAPIKey, redact func(string) string, authIndices []string, start, end time.Time, fee int64, selected, saved []int64) ([]dto.BillingMember, int64, float64, error) {
+	byKey := billingKeysByValue(keys)
+	pending := billingEventIDSet(selected)
+	savedIDs := billingEventIDSet(saved)
 	byMember := make(map[int64]*billingAccumulator)
 	var events int64
-	err := repository.StreamBillingUsage(tx, authIndices, start, end, func(event entities.UsageEvent) error {
-		key, known := byKey[event.APIGroupKey]
-		if event.APIGroupKey == "" || !known || key.ID <= 0 || key.ID > billingMaxSafeInteger {
+	addUsage := func(event entities.UsageEvent, key entities.CPAAPIKey, known bool) error {
+		if !known || key.ID <= 0 || key.ID > billingMaxSafeInteger {
 			return fmt.Errorf("%w: an event has no known participant API key; sync key metadata before saving", ErrBillingIncomplete)
 		}
 		if event.CostUSD == nil || event.CostAvailable == nil || !*event.CostAvailable {
@@ -382,9 +520,32 @@ func calculateBillingUsage(tx *gorm.DB, keys []entities.CPAAPIKey, redact func(s
 		member.compensation = (total - member.cost) - increment
 		member.cost = total
 		return nil
+	}
+	var usageErr error
+	err := repository.StreamBillingUsage(tx, authIndices, start, end, func(event entities.UsageEvent) error {
+		key, known := byKey[event.APIGroupKey]
+		if _, excluded := pending[event.ID]; excluded {
+			if _, previouslySaved := savedIDs[event.ID]; known && !previouslySaved {
+				return fmt.Errorf("%w: event %d matches a billing participant and cannot be newly excluded", ErrBillingInvalidInput, event.ID)
+			}
+			delete(pending, event.ID)
+		} else if usageErr == nil {
+			usageErr = addUsage(event, key, known)
+		}
+		// If any submitted ID is still pending, keep checking scope even when
+		// another event already prevents calculation.
+		if len(pending) == 0 {
+			return usageErr
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, 0, 0, err
+	}
+	for _, id := range selected {
+		if _, missing := pending[id]; missing {
+			return nil, 0, 0, fmt.Errorf("%w: excluded event %d does not exist in this account and billing window", ErrBillingInvalidInput, id)
+		}
 	}
 	members := make([]billingAccumulator, 0, len(byMember))
 	for _, member := range byMember {

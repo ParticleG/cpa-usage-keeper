@@ -359,6 +359,194 @@ func TestBillingFailurePreservesOldBillAndIsolatesCycles(t *testing.T) {
 	}
 }
 
+func TestBillingExclusionsPreserveUsageAndRemainScopedToSavedCycle(t *testing.T) {
+	f := newBillingFixture(t)
+	ctx := context.Background()
+	original, err := f.service.SaveBillingBill(ctx, f.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var oldSnapshot entities.BillingBill
+	if err := f.db.First(&oldSnapshot, original.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(oldSnapshot.SnapshotJSON, "excluded_event_ids") {
+		t.Fatal("empty exclusion list changed the old snapshot wire format")
+	}
+	oldBills, err := f.service.ListBillingBills(ctx, f.request.AuthIndex)
+	if err != nil || len(oldBills) != 1 || !reflect.DeepEqual(oldBills[0], original) {
+		t.Fatalf("existing snapshot without exclusion IDs did not load: %+v %v", oldBills, err)
+	}
+	available, cost := true, 10.0
+	unknown := []entities.UsageEvent{
+		{ID: 111, AuthIndex: "account-a", APIGroupKey: "custom-unmatched-first", Timestamp: f.start, Model: "missing-price"},
+		{ID: 112, AuthIndex: "account-a", APIGroupKey: "custom-unmatched-second", Timestamp: f.start, Model: "priced", CostUSD: &cost, CostAvailable: &available},
+	}
+	if err := f.db.Create(&unknown).Error; err != nil {
+		t.Fatal(err)
+	}
+	request := f.request
+	request.ExcludedEventIDs = []int64{111}
+	if _, err := f.service.SaveBillingBill(ctx, request); !errors.Is(err, ErrBillingIncomplete) {
+		t.Fatalf("unselected unknown event did not prevent save: %v", err)
+	}
+	for _, id := range []int64{101, 104, 105, 106, 107, 999} {
+		t.Run(fmt.Sprint(id), func(t *testing.T) {
+			request.ExcludedEventIDs = []int64{111, 112, id}
+			if _, err := f.service.SaveBillingBill(ctx, request); !errors.Is(err, ErrBillingInvalidInput) {
+				t.Fatalf("invalid exclusion was not rejected: %v", err)
+			}
+		})
+	}
+	request.ExcludedEventIDs = []int64{112, 111}
+	saved, err := f.service.SaveBillingBill(ctx, request)
+	if err != nil || saved.ID != original.ID || !reflect.DeepEqual(saved.ExcludedEventIDs, []int64{111, 112}) || saved.Events != 3 || saved.TotalCostUSD != 4 {
+		t.Fatalf("wrong bill after excluding selected events: %+v %v", saved, err)
+	}
+	var usageCount int64
+	if err := f.db.Model(&entities.UsageEvent{}).Where("id IN ?", []int64{111, 112}).Count(&usageCount).Error; err != nil || usageCount != 2 {
+		t.Fatalf("exclusions modified raw events: count=%d err=%v", usageCount, err)
+	}
+	listed, err := f.service.ListBillingBills(ctx, request.AuthIndex)
+	if err != nil || len(listed) != 1 || !reflect.DeepEqual(listed[0], saved) {
+		t.Fatalf("saved exclusions did not round trip: %+v %v", listed, err)
+	}
+	columns := entities.UsageEventStorageColumns
+	if err := f.db.Exec("INSERT INTO usage_events_archive (" + columns + ") SELECT " + columns + " FROM usage_events WHERE id = 112").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Delete(&entities.UsageEvent{}, 112).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// A known member with missing cost may not be newly selected even if the
+	// same member's event can retain an exclusion that predates the key sync.
+	for _, event := range unknown {
+		if err := f.db.Create(&entities.CPAAPIKey{APIKey: event.APIGroupKey}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	withoutCost := entities.UsageEvent{ID: 113, AuthIndex: "account-a", APIGroupKey: f.keys[0].APIKey, Timestamp: f.start, Model: "missing-price"}
+	if err := f.db.Create(&withoutCost).Error; err != nil {
+		t.Fatal(err)
+	}
+	request.ExcludedEventIDs = []int64{111, 112, 113}
+	if _, err := f.service.SaveBillingBill(ctx, request); !errors.Is(err, ErrBillingInvalidInput) {
+		t.Fatalf("known member without cost could be newly excluded: %v", err)
+	}
+	if err := f.db.Delete(&withoutCost).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	request.ExcludedEventIDs = nil
+	request.Fee = "2.01"
+	recalculated, err := f.service.SaveBillingBill(ctx, request)
+	if err != nil || recalculated.ID != saved.ID || recalculated.FeeCents != 201 || !reflect.DeepEqual(recalculated.ExcludedEventIDs, []int64{111, 112}) || recalculated.Events != 3 || recalculated.TotalCostUSD != 4 {
+		t.Fatalf("omitted list did not retain and recalculate the saved exclusions: %+v %v", recalculated, err)
+	}
+	candidates := dto.BillingExclusionCandidatesRequest{AuthIndex: request.AuthIndex, Cycle: request.Cycle, WindowStart: request.WindowStart, WindowEnd: request.WindowEnd}
+	page, err := f.service.ListBillingExclusionCandidates(ctx, candidates)
+	if err != nil || len(page.Events) != 2 || page.Events[0].ID != 111 || page.Events[0].CostUSD != nil || page.Events[1].ID != 112 || page.Events[1].CostUSD == nil || *page.Events[1].CostUSD != 10 {
+		t.Fatalf("saved events should remain selectable after key sync: %+v %v", page, err)
+	}
+	candidates.Cycle++
+	page, err = f.service.ListBillingExclusionCandidates(ctx, candidates)
+	if err != nil || len(page.Events) != 0 || page.Events == nil {
+		t.Fatalf("saved selections leaked to another cycle: %+v %v", page, err)
+	}
+	otherCycle := request
+	otherCycle.Cycle++
+	otherCycle.ExcludedEventIDs = []int64{111, 112}
+	if _, err := f.service.SaveBillingBill(ctx, otherCycle); !errors.Is(err, ErrBillingInvalidInput) {
+		t.Fatalf("another cycle reused the saved exception: %v", err)
+	}
+	narrower := request
+	narrower.WindowStart = f.start.Add(time.Nanosecond).Format(time.RFC3339Nano)
+	if _, err := f.service.SaveBillingBill(ctx, narrower); !errors.Is(err, ErrBillingInvalidInput) {
+		t.Fatalf("out-of-window retained exclusions were ignored: %v", err)
+	}
+	if err := f.db.Delete(&entities.UsageEvent{}, 111).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.service.SaveBillingBill(ctx, request); !errors.Is(err, ErrBillingInvalidInput) {
+		t.Fatalf("missing retained exclusion was silently ignored: %v", err)
+	}
+	if err := f.db.Create(&unknown[0]).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := f.db.Model(&unknown[0]).Updates(map[string]any{"cost_usd": 2.0, "cost_available": true}).Error; err != nil {
+		t.Fatal(err)
+	}
+	request.ExcludedEventIDs = []int64{}
+	cleared, err := f.service.SaveBillingBill(ctx, request)
+	if err != nil || cleared.ID != saved.ID || len(cleared.ExcludedEventIDs) != 0 || cleared.Events != 5 || cleared.TotalCostUSD != 16 {
+		t.Fatalf("explicit empty list did not restore priced events: %+v %v", cleared, err)
+	}
+	listed, err = f.service.ListBillingBills(ctx, request.AuthIndex)
+	if err != nil || len(listed) != 1 || !reflect.DeepEqual(listed[0], cleared) {
+		t.Fatalf("empty exclusion list did not persist: %+v %v", listed, err)
+	}
+}
+
+func TestBillingExclusionCandidatesPageAcrossHotAndArchive(t *testing.T) {
+	f := newBillingFixture(t)
+	ctx := context.Background()
+	accountID := "stable-billing-account"
+	if err := f.db.Model(&entities.UsageIdentity{}).Where("identity = ?", "account-a").
+		Updates(map[string]any{"provider": "codex", "account_id": accountID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	replacement := entities.UsageIdentity{AuthType: entities.UsageIdentityAuthTypeCredential, Identity: "account-a-new", Provider: "codex", AccountID: &accountID}
+	if err := f.db.Create(&replacement).Error; err != nil {
+		t.Fatal(err)
+	}
+	unknown := make([]entities.UsageEvent, 0, 104)
+	for id := int64(200); id <= 302; id++ {
+		authIndex := "account-a"
+		if id == 301 {
+			authIndex = replacement.Identity
+		}
+		unknown = append(unknown, entities.UsageEvent{ID: id, AuthIndex: authIndex,
+			Timestamp: f.end.Add(-time.Duration(id) * time.Nanosecond), Model: "candidate", TotalTokens: id})
+	}
+	unknown = append(unknown, entities.UsageEvent{ID: 303, AuthIndex: "account-b", Timestamp: f.start, Model: "other account"})
+	if err := f.db.Create(&unknown).Error; err != nil {
+		t.Fatal(err)
+	}
+	columns := entities.UsageEventStorageColumns
+	if err := f.db.Exec("INSERT INTO usage_events_archive (" + columns + ") SELECT " + columns + " FROM usage_events WHERE id >= 200 AND id % 2 = 0").Error; err != nil {
+		t.Fatal(err)
+	}
+	// Keep id 202 in both stores, with a known hot row winning over the
+	// otherwise eligible archive copy.
+	if err := f.db.Model(&entities.UsageEvent{}).Where("id = ?", 202).UpdateColumn("api_group_key", f.keys[0].APIKey).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Where("id >= 200 AND id % 2 = 0 AND id <> 202").Delete(&entities.UsageEvent{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	request := dto.BillingExclusionCandidatesRequest{AuthIndex: "account-a", Cycle: 1, WindowStart: f.request.WindowStart, WindowEnd: f.request.WindowEnd}
+	page, err := f.service.ListBillingExclusionCandidates(ctx, request)
+	if err != nil || len(page.Events) != 100 || page.NextCursor != 300 {
+		t.Fatalf("wrong first page size/cursor: %d %d %v", len(page.Events), page.NextCursor, err)
+	}
+	for i, event := range page.Events {
+		expectedID := 200 + int64(i)
+		if expectedID >= 202 {
+			expectedID++
+		}
+		if event.ID != expectedID || event.TotalTokens != expectedID {
+			t.Fatalf("first page event %d: got %+v, want id and tokens %d", i, event, expectedID)
+		}
+	}
+	request.AfterID = &page.NextCursor
+	page, err = f.service.ListBillingExclusionCandidates(ctx, request)
+	if err != nil || len(page.Events) != 2 || page.Events[0].ID != 301 || page.Events[1].ID != 302 || page.NextCursor != 0 {
+		t.Fatalf("wrong terminal page: %+v %v", page, err)
+	}
+}
+
 func TestBillingConcurrentOverlappingCyclesCannotBothSave(t *testing.T) {
 	f := newBillingFixture(t)
 	start := make(chan struct{})

@@ -35,6 +35,20 @@ func registerBillingRoutes(router gin.IRoutes, provider service.BillingProvider)
 		}
 		c.JSON(http.StatusOK, gin.H{"bills": bills})
 	})
+	router.GET("/billing/exclusion-candidates", func(c *gin.Context) {
+		setNoStoreHeaders(c)
+		var request dto.BillingExclusionCandidatesRequest
+		if err := c.ShouldBindQuery(&request); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid billing exclusion candidates query"})
+			return
+		}
+		page, err := provider.ListBillingExclusionCandidates(c.Request.Context(), request)
+		if err != nil {
+			writeBillingError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, page)
+	})
 	router.PUT("/billing/bills", func(c *gin.Context) {
 		setNoStoreHeaders(c)
 		var request dto.SaveBillingBillRequest

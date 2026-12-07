@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, appPath, isCostsBusy, isUsageRangeBoundsConflict, createUsageEventRequestLogDownloadURL, deleteCredentials, exportUsageEvents, fetchAnalysis, fetchAnalysisLatency, fetchAnalysisSubscriptionQuotas, fetchAuthSessions, fetchCodexQuotaHistory, setQuotaCyclePlan, fetchCpaApiKeyOptions, fetchCpaApiKeys, fetchCpaApiKeySettings, fetchKeyActivity, fetchKeyAnalysis, fetchKeyAnalysisLatency, fetchKeyOverview, fetchKeyOverviewRealtime, fetchQuotaAutoRefreshSettings, fetchUsageActivity, fetchUsageOverview, fetchUsageOverviewRealtime, fetchUsageQuotaCache, fetchUsageQuotaInspectionStatus, fetchUsageQuotaResetCredits, fetchUpdateCheck, fetchUsageEventModelFilterOptions, fetchUsageEventRequestLog, fetchUsageEventSourceFilterOptions, fetchUsageEvents, fetchUsageIdentities, fetchUsageIdentitiesPage, fetchUsageQuotaRefreshTask, fetchVersion, loginWithCPAAPIKey, logout, openUsageEventsLive, refreshUsageQuotas, resetUsageQuota, revokeAuthSession, setCredentialsDisabled, setCredentialDisabled, setCredentialPriority, startUsageQuotaInspection, updateAuthSessionAlias, updateCpaApiKeyAlias, updateQuotaAutoRefreshSettings } from '../api';
+import { ApiError, appPath, isCostsBusy, isUsageRangeBoundsConflict, createUsageEventRequestLogDownloadURL, deleteCredentials, exportUsageEvents, fetchAnalysis, fetchAnalysisLatency, fetchAnalysisSubscriptionQuotas, fetchAuthSessions, fetchBillingExclusionCandidates, fetchCodexQuotaHistory, setQuotaCyclePlan, fetchCpaApiKeyOptions, fetchCpaApiKeys, fetchCpaApiKeySettings, fetchKeyActivity, fetchKeyAnalysis, fetchKeyAnalysisLatency, fetchKeyOverview, fetchKeyOverviewRealtime, fetchQuotaAutoRefreshSettings, fetchUsageActivity, fetchUsageOverview, fetchUsageOverviewRealtime, fetchUsageQuotaCache, fetchUsageQuotaInspectionStatus, fetchUsageQuotaResetCredits, fetchUpdateCheck, fetchUsageEventModelFilterOptions, fetchUsageEventRequestLog, fetchUsageEventSourceFilterOptions, fetchUsageEvents, fetchUsageIdentities, fetchUsageIdentitiesPage, fetchUsageQuotaRefreshTask, fetchVersion, loginWithCPAAPIKey, logout, openUsageEventsLive, refreshUsageQuotas, resetUsageQuota, revokeAuthSession, setCredentialsDisabled, setCredentialDisabled, setCredentialPriority, startUsageQuotaInspection, updateAuthSessionAlias, updateCpaApiKeyAlias, updateQuotaAutoRefreshSettings } from '../api';
 
 const headerValue = (init: RequestInit | undefined, name: string): string | null => new Headers(init?.headers).get(name);
 
@@ -47,6 +47,29 @@ describe('fetchUsageEvents', () => {
     expect(init).toMatchObject({ credentials: 'include', method: 'POST' });
     expect(headerValue(init, 'Content-Type')).toBe('application/json');
     expect(init?.body).toBe(JSON.stringify({ apiKey: 'sk-cpa-viewer' }));
+  });
+
+  it('requests billing exclusion candidates with exact window boundaries and an optional cursor', async () => {
+    const response = {
+      events: [{ id: 7, timestamp: '2026-08-02T00:00:00Z', model: 'model-a', failed: true, total_tokens: 2, cost_usd: null }],
+      next_cursor: 7,
+    };
+    const fetchMock = mockJSON(response);
+    const scope = {
+      auth_index: 'account&other=value', cycle: 2,
+      window_start: '2026-08-01T00:00:00.012345+05:30', window_end: '2026-09-01T00:00:00Z',
+    };
+    const signal = new AbortController().signal;
+    expect(await fetchBillingExclusionCandidates(scope, undefined, signal)).toEqual(response);
+    await fetchBillingExclusionCandidates(scope, 7, signal);
+
+    const [first, next] = fetchMock.mock.calls.map(([url]) => new URL(String(url), 'http://localhost'));
+    expect(first.pathname).toBe('/api/v1/billing/exclusion-candidates');
+    expect(next.pathname).toBe(first.pathname);
+    const expected = { ...scope, cycle: '2' };
+    expect(Object.fromEntries(first.searchParams)).toEqual(expected);
+    expect(Object.fromEntries(next.searchParams)).toEqual({ ...expected, after_id: '7' });
+    expect(fetchMock.mock.calls[1][1]).toMatchObject({ credentials: 'include', signal, cache: 'no-store' });
   });
 
   it('loads key overview with only the viewer range query', async () => {

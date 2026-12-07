@@ -1,4 +1,4 @@
-import type { BillingAccount, BillingBill, SaveBillingBillRequest } from '@/lib/billing';
+import type { BillingAccount, BillingBill, BillingScope, SaveBillingBillRequest } from '@/lib/billing';
 
 export interface BillingDraft {
   cycle: string;
@@ -73,15 +73,20 @@ export function newBillingDraft(account: BillingAccount, bills: readonly Billing
   };
 }
 
-export function billingDraftRequest(authIndex: string, draft: BillingDraft): SaveBillingBillRequest | null {
+export function billingDraftScope(authIndex: string, draft: BillingDraft): BillingScope | null {
   const cycle = Number(draft.cycle);
   const start = billingTimestamp(draft.start, draft.originalStart);
   const end = billingTimestamp(draft.end, draft.originalEnd);
-  const fee = draft.fee.trim();
   if (!/^\d+$/.test(draft.cycle) || !Number.isSafeInteger(cycle) || cycle <= 0
-    || !start || !end || new Date(start).getTime() >= new Date(end).getTime()
-    || !/^\d{1,9}(?:\.\d{1,2})?$/.test(fee) || Number(fee) <= 0 || Number(fee) > 999999999.99) return null;
-  return { auth_index: authIndex, cycle, window_start: start, window_end: end, fee, fee_note: draft.feeNote };
+    || !start || !end || new Date(start).getTime() >= new Date(end).getTime()) return null;
+  return { auth_index: authIndex, cycle, window_start: start, window_end: end };
+}
+
+export function billingDraftRequest(authIndex: string, draft: BillingDraft): SaveBillingBillRequest | null {
+  const scope = billingDraftScope(authIndex, draft);
+  const fee = draft.fee.trim();
+  if (!scope || !/^\d{1,9}(?:\.\d{1,2})?$/.test(fee) || Number(fee) <= 0 || Number(fee) > 999999999.99) return null;
+  return { ...scope, fee, fee_note: draft.feeNote };
 }
 
 const csvCell = (value: string | number): string => {
