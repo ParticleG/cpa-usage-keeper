@@ -2,6 +2,7 @@ package test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"log"
 	"strings"
@@ -138,6 +139,104 @@ func TestProcessRedisUsageInboxRollsBackAllChunksWhenLaterProcessedMarkFails(t *
 		if row.UsageEventKey != "" || row.ProcessedAt != nil {
 			t.Fatalf("expected processed fields rolled back at index %d, got %+v", i, row)
 		}
+	}
+}
+
+func TestProcessRedisUsageInboxDiscardsOnlyRejectedData(t *testing.T) {
+	db := openUsageServiceTestDatabase(t)
+	if _, err := repository.InsertRedisUsageInboxMessages(db, redisInboxBatchInputs("constraint", 3, time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE TRIGGER reject_one BEFORE INSERT ON usage_events WHEN NEW.request_id = 'constraint-1' BEGIN SELECT RAISE(ABORT, 'invalid data'); END`).Error; err != nil {
+		t.Fatal(err)
+	}
+	syncer := service.NewSyncServiceWithOptions(db, service.SyncServiceOptions{PricingCatalog: emptyPricingCatalogForTest(), UsageAggregationNotifier: &recordingUsageAggregationNotifier{}})
+	for attempt := 1; attempt <= 5; attempt++ {
+		if _, err := syncer.ProcessRedisUsageInbox(t.Context()); err == nil || !strings.Contains(err.Error(), "invalid data") {
+			t.Fatalf("attempt %d: %v", attempt, err)
+		}
+	}
+	if result, err := syncer.ProcessRedisUsageInbox(t.Context()); err != nil || result.InsertedEvents != 2 {
+		t.Fatalf("expected remaining good rows, got result=%+v err=%v", result, err)
+	}
+	var requests []string
+	if err := db.Model(&entities.UsageEvent{}).Order("id").Pluck("request_id", &requests).Error; err != nil || strings.Join(requests, ",") != "constraint-0,constraint-2" {
+		t.Fatalf("stored requests=%v err=%v", requests, err)
+	}
+}
+
+func TestProcessRedisUsageInboxRecoversFromStorageFailure(t *testing.T) {
+	for _, fault := range []string{"database or disk is full", "database is locked"} {
+		t.Run(fault, func(t *testing.T) {
+			db := openUsageServiceTestDatabase(t)
+			rows, err := repository.InsertRedisUsageInboxMessages(db, redisInboxBatchInputs("storage", 2, time.Now()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var recoverStorage func()
+			if fault == "database or disk is full" {
+				// 强制真实 SQLite INSERT 需要新页，不占满宿主机文件系统。
+				for _, statement := range []string{
+					`CREATE TABLE pressure (payload BLOB)`,
+					`CREATE TRIGGER need_page AFTER INSERT ON usage_events BEGIN INSERT INTO pressure VALUES (zeroblob(1048576)); END`,
+					`PRAGMA max_page_count = 1`,
+				} {
+					if err := db.Exec(statement).Error; err != nil {
+						t.Fatal(err)
+					}
+				}
+				recoverStorage = func() {
+					if err := db.Exec(`PRAGMA max_page_count = 1000000`).Error; err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else {
+				if err := db.Exec(`PRAGMA busy_timeout = 0`).Error; err != nil {
+					t.Fatal(err)
+				}
+				var file string
+				if err := db.Raw(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&file).Error; err != nil {
+					t.Fatal(err)
+				}
+				other, err := sql.Open("sqlite3", file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer other.Close()
+				if _, err := other.Exec(`BEGIN IMMEDIATE`); err != nil {
+					t.Fatal(err)
+				}
+				recoverStorage = func() {
+					if _, err := other.Exec(`ROLLBACK`); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			notifier := &recordingUsageAggregationNotifier{}
+			syncer := service.NewSyncServiceWithOptions(db, service.SyncServiceOptions{PricingCatalog: emptyPricingCatalogForTest(), UsageAggregationNotifier: notifier})
+			for attempt := 1; attempt <= 6; attempt++ {
+				result, err := syncer.ProcessRedisUsageInbox(t.Context())
+				if err == nil || !strings.Contains(err.Error(), fault) || result == nil || !result.RetryPending || result.DiscardedRows != 0 {
+					t.Fatalf("attempt %d: result=%+v err=%v", attempt, result, err)
+				}
+			}
+			assertTokenProcessorUsageEventCount(t, db, 0)
+			for _, original := range rows {
+				var stored entities.RedisUsageInbox
+				if err := db.First(&stored, original.ID).Error; err != nil || stored.RawMessage != original.RawMessage || stored.Status != repository.RedisUsageInboxStatusPending || stored.AttemptCount != 0 {
+					t.Fatalf("inbox changed during outage: row=%+v err=%v", stored, err)
+				}
+			}
+			recoverStorage()
+			if result, err := syncer.ProcessRedisUsageInbox(t.Context()); err != nil || result.InsertedEvents != 2 {
+				t.Fatalf("recovery: result=%+v err=%v", result, err)
+			}
+			if result, err := syncer.ProcessRedisUsageInbox(t.Context()); err != nil || !result.Empty || notifier.usageCalls != 1 {
+				t.Fatalf("repeated processing: result=%+v notifications=%d err=%v", result, notifier.usageCalls, err)
+			}
+			assertTokenProcessorUsageEventCount(t, db, 2)
+		})
 	}
 }
 

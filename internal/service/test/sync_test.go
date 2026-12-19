@@ -699,8 +699,8 @@ func TestProcessRedisUsageInboxDoesNotFallbackWhenUsageTypeLookupErrors(t *testi
 	if err := db.First(&inbox, rows[0].ID).Error; err != nil {
 		t.Fatalf("load inbox row: %v", err)
 	}
-	if inbox.Status != repository.RedisUsageInboxStatusProcessFailed || !strings.Contains(inbox.LastError, "load active usage identity types for redis usage") {
-		t.Fatalf("expected inbox row process_failed with lookup error, got %+v", inbox)
+	if !result.RetryPending || inbox.Status != repository.RedisUsageInboxStatusPending || inbox.AttemptCount != 0 {
+		t.Fatalf("identity lookup must not consume message retries, got %+v", inbox)
 	}
 }
 

@@ -12,8 +12,6 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-var errRedisIngestInboxWrite = errors.New("redis ingest inbox write failed")
-
 // Redis ingest 相关文件导览：
 // - redis_ingest_runner.go：远端 usage 消息写入 redis_usage_inboxes 的主状态机。
 // - redis_ingest_state.go：定义长期 sync mode、临时子状态和状态展示字符串。
@@ -205,11 +203,8 @@ func (r *RedisIngestRunner) Run(ctx context.Context) error {
 			// 模式退出后重新探测，允许后续升级到 subscribe。
 			continue
 		}
-		if errors.Is(redisErr, errRedisIngestInboxWrite) {
-			if !r.pauseAfterInboxWriteFailure(ctx, "redis_inbox_write_failed", redisErr) {
-				return nil
-			}
-			continue
+		if errors.Is(redisErr, context.Canceled) {
+			return nil
 		}
 		// Redis pull 失败继续降级到 HTTP，日志保留 Redis 失败原因。
 		r.recordWarning("redis_pull_unavailable", redisErr)
@@ -232,11 +227,8 @@ func (r *RedisIngestRunner) Run(ctx context.Context) error {
 			// http_pull 模式退出后重新探测，避免异常退出后永久停止。
 			continue
 		}
-		if errors.Is(httpErr, errRedisIngestInboxWrite) {
-			if !r.pauseAfterInboxWriteFailure(ctx, "http_inbox_write_failed", httpErr) {
-				return nil
-			}
-			continue
+		if errors.Is(httpErr, context.Canceled) {
+			return nil
 		}
 		// 三条远端入口都失败时合并错误，状态和日志能同时看到完整失败链。
 		joined := errors.Join(subErr, redisErr, httpErr)
@@ -262,11 +254,7 @@ func (r *RedisIngestRunner) runSubscribeMode(ctx context.Context, sub UsageSubsc
 	for {
 		// 每次初次连接或重连成功后都做一次 batch pull backfill。
 		if err := r.backfillAfterSubscribe(ctx); err != nil {
-			_ = current.Close()
-			if !r.pauseAfterInboxWriteFailure(ctx, "redis_inbox_write_failed", err) {
-				return context.Canceled
-			}
-			return nil
+			return err
 		}
 		// 内层循环专门接收当前订阅连接上的推送消息。
 		for {
@@ -282,14 +270,7 @@ func (r *RedisIngestRunner) runSubscribeMode(ctx context.Context, sub UsageSubsc
 				// 应用关停时直接返回，避免进入降级轮询。
 				return err
 			}
-			if errors.Is(err, errRedisIngestInboxWrite) {
-				_ = current.Close()
-				if !r.pauseAfterInboxWriteFailure(ctx, "redis_inbox_write_failed", err) {
-					return context.Canceled
-				}
-				return nil
-			}
-			// 非取消错误代表订阅断开或写入失败，需要 error 日志。
+			// 非取消错误代表订阅断开，需要 error 日志。
 			r.recordError("subscribe_disconnected", err)
 			// 旧连接已不可用，先关闭再进入降级轮询，避免递归重连导致连接泄漏。
 			_ = current.Close()
@@ -319,7 +300,7 @@ func (r *RedisIngestRunner) backfillAfterSubscribe(ctx context.Context) error {
 		logrus.WithFields(logrus.Fields{"message_count": redisCount, "batch_count": redisBatches}).Info("redis subscribe backfill used redis pull")
 		return nil
 	}
-	if errors.Is(err, errRedisIngestInboxWrite) {
+	if errors.Is(err, context.Canceled) {
 		return err
 	}
 	// Redis backfill 失败不影响已建立的 subscribe，需要继续尝试 HTTP backfill。
@@ -333,7 +314,7 @@ func (r *RedisIngestRunner) backfillAfterSubscribe(ctx context.Context) error {
 		logrus.WithFields(logrus.Fields{"message_count": httpCount, "batch_count": httpBatches}).Info("redis subscribe backfill used http pull")
 		return nil
 	}
-	if errors.Is(err, errRedisIngestInboxWrite) {
+	if errors.Is(err, context.Canceled) {
 		return err
 	}
 	// 两种 backfill 都失败也不终止 subscribe，因为订阅连接已经能接收新消息。
@@ -380,17 +361,8 @@ func (r *RedisIngestRunner) receiveSubscribeBatches(ctx context.Context, sub Usa
 		message, err := sub.Receive(windowCtx)
 		if err != nil {
 			// 已有首条消息时，任何窗口结束/断开前都先把已有 batch 落库。
-			if len(batch) > 0 {
-				// 订阅消息仍按 raw usage JSON 原样写入 inbox，后续解码路径不变。
-				inserted, writeErr := r.writer.Insert(ctx, RedisIngestSourceSubscribe, batch, timeutil.NormalizeStorageTime(r.now()))
-				if writeErr != nil {
-					// 写入失败说明本地 durable sink 不可用，不能继续消费更多远端消息。
-					return fmt.Errorf("%w: %v", errRedisIngestInboxWrite, writeErr)
-				}
-				// 订阅循环收到和写入的数量只放 debug，不能在 info 刷屏。
-				if logrus.IsLevelEnabled(logrus.DebugLevel) {
-					logrus.WithFields(logrus.Fields{"message_count": len(batch), "inserted_count": inserted}).Debug("redis subscribe messages received")
-				}
+			if writeErr := r.writeInboxBatch(ctx, RedisIngestSourceSubscribe, batch); writeErr != nil {
+				return writeErr
 			}
 			if errors.Is(err, context.DeadlineExceeded) {
 				// 1s 聚合窗口正常结束，不视为订阅失败。
@@ -403,16 +375,7 @@ func (r *RedisIngestRunner) receiveSubscribeBatches(ctx context.Context, sub Usa
 		batch = append(batch, message)
 	}
 	// 达到 batch size 后立即写入，不再等待 1s 窗口结束。
-	inserted, err := r.writer.Insert(ctx, RedisIngestSourceSubscribe, batch, timeutil.NormalizeStorageTime(r.now()))
-	if err != nil {
-		// 写入失败说明本地 durable sink 不可用，不能继续消费更多远端消息。
-		return fmt.Errorf("%w: %v", errRedisIngestInboxWrite, err)
-	}
-	// 订阅循环收到和写入的数量只放 debug，不能在 info 刷屏。
-	if logrus.IsLevelEnabled(logrus.DebugLevel) {
-		logrus.WithFields(logrus.Fields{"message_count": len(batch), "inserted_count": inserted}).Debug("redis subscribe messages received")
-	}
-	return nil
+	return r.writeInboxBatch(ctx, RedisIngestSourceSubscribe, batch)
 }
 
 func (r *RedisIngestRunner) runSubscribeDegradedPolling(ctx context.Context) (UsageSubscription, error) {
@@ -465,11 +428,8 @@ func (r *RedisIngestRunner) runSubscribeDegradedPolling(ctx context.Context) (Us
 			}
 			continue
 		}
-		if errors.Is(err, errRedisIngestInboxWrite) {
-			if !r.pauseAfterInboxWriteFailure(ctx, "redis_inbox_write_failed", err) {
-				return nil, context.Canceled
-			}
-			continue
+		if errors.Is(err, context.Canceled) {
+			return nil, err
 		}
 		// Redis pull 失败后保留错误，后面如果 HTTP 也失败要一起上报。
 		redisErr := err
@@ -496,11 +456,8 @@ func (r *RedisIngestRunner) runSubscribeDegradedPolling(ctx context.Context) (Us
 			}
 			continue
 		}
-		if errors.Is(err, errRedisIngestInboxWrite) {
-			if !r.pauseAfterInboxWriteFailure(ctx, "redis_inbox_write_failed", err) {
-				return nil, context.Canceled
-			}
-			continue
+		if errors.Is(err, context.Canceled) {
+			return nil, err
 		}
 		// HTTP 也失败时保留错误，与 Redis 错误合并后上报。
 		httpErr := err
@@ -551,11 +508,8 @@ func (r *RedisIngestRunner) runRedisPullMode(ctx context.Context) error {
 					continue
 				}
 				// 恢复探测失败只记录 warning，HTTP 降级继续保持服务可用。
-				if errors.Is(err, errRedisIngestInboxWrite) {
-					if !r.pauseAfterInboxWriteFailure(ctx, "redis_inbox_write_failed", err) {
-						return context.Canceled
-					}
-					continue
+				if errors.Is(err, context.Canceled) {
+					return err
 				}
 				r.recordWarning("redis_recovery_failed", err)
 				nextRedisRetryAt = r.now().Add(redisIngestRecoveryRetryInterval)
@@ -579,11 +533,8 @@ func (r *RedisIngestRunner) runRedisPullMode(ctx context.Context) error {
 				continue
 			}
 			// HTTP 降级路径也失败时进入退避。
-			if errors.Is(err, errRedisIngestInboxWrite) {
-				if !r.pauseAfterInboxWriteFailure(ctx, "redis_inbox_write_failed", err) {
-					return context.Canceled
-				}
-				continue
+			if errors.Is(err, context.Canceled) {
+				return err
 			}
 			// 降级 HTTP 已不可用，下一次成功需要重新发连接事件。
 			markConnectionUnavailable(&connectionSource, redisIngestConnectionHTTP)
@@ -618,11 +569,8 @@ func (r *RedisIngestRunner) runRedisPullMode(ctx context.Context) error {
 			continue
 		}
 		// Redis pull 失败后保存错误，如果 HTTP 也失败需要合并上报。
-		if errors.Is(err, errRedisIngestInboxWrite) {
-			if !r.pauseAfterInboxWriteFailure(ctx, "redis_inbox_write_failed", err) {
-				return context.Canceled
-			}
-			continue
+		if errors.Is(err, context.Canceled) {
+			return err
 		}
 		redisErr := err
 		// Redis 已经不可用，清除当前来源；后续 HTTP 接管或 Redis 恢复会重新通知。
@@ -651,11 +599,8 @@ func (r *RedisIngestRunner) runRedisPullMode(ctx context.Context) error {
 			continue
 		}
 		// HTTP 也失败时保留错误。
-		if errors.Is(err, errRedisIngestInboxWrite) {
-			if !r.pauseAfterInboxWriteFailure(ctx, "redis_inbox_write_failed", err) {
-				return context.Canceled
-			}
-			continue
+		if errors.Is(err, context.Canceled) {
+			return err
 		}
 		httpErr := err
 		// 双失败时指数退避，避免持续故障高频请求。
@@ -700,10 +645,10 @@ func (r *RedisIngestRunner) runHTTPPullMode(ctx context.Context) error {
 			continue
 		}
 		// HTTP 连续失败按指数退避增长到上限。
-		if !errors.Is(err, errRedisIngestInboxWrite) {
-			// 本地 inbox 写入失败不清除 HTTP 来源，避免把本地 sink 故障误判为远端断开。
-			markConnectionUnavailable(&connectionSource, redisIngestConnectionHTTP)
+		if errors.Is(err, context.Canceled) {
+			return err
 		}
+		markConnectionUnavailable(&connectionSource, redisIngestConnectionHTTP)
 		delay := r.failureBackoff.NextDelay()
 		// HTTP 是本模式唯一链路，每次失败都记录 error。
 		r.recordError("http_pull_failed", err)
@@ -752,14 +697,8 @@ func (r *RedisIngestRunner) serialPullAndWrite(ctx context.Context, sourceName s
 		return 0, nil
 	}
 	// 所有来源的 raw usage message 都写入 redis_usage_inboxes，保持后续 decode/process 不变。
-	inserted, err := r.writer.Insert(ctx, writeSourceName, messages, timeutil.NormalizeStorageTime(r.now()))
-	if err != nil {
-		// 落库失败必须返回给上层，不能吞掉导致消息丢失不可见。
-		return 0, fmt.Errorf("%w: %v", errRedisIngestInboxWrite, err)
-	}
-	// 每次写入数量也属于可刷屏排查信息，只写 debug。
-	if logrus.IsLevelEnabled(logrus.DebugLevel) {
-		logrus.WithFields(logrus.Fields{"source": writeSourceName, "message_count": len(messages), "inserted_count": inserted}).Debug("redis ingest wrote usage messages")
+	if err := r.writeInboxBatch(ctx, writeSourceName, messages); err != nil {
+		return 0, err
 	}
 	// 返回本次远端实际拉取数量，调用方据此判断是否可能还有下一批。
 	return len(messages), nil
@@ -805,6 +744,9 @@ func (r *RedisIngestRunner) validate() error {
 	if r.writer == nil {
 		// writer 缺失会导致 raw message 无法进入 durable inbox。
 		return fmt.Errorf("redis ingest writer is nil")
+	}
+	if control, ok := r.writer.(*ControlAwareRedisInboxWriter); ok && (control == nil || control.delegate == nil) {
+		return fmt.Errorf("redis inbox writer delegate is nil")
 	}
 	if r.config.IdleInterval <= 0 {
 		// 非正 idle interval 会导致空队列时忙循环，强制退回 1s。
@@ -901,12 +843,47 @@ func (r *RedisIngestRunner) recordState(mode RedisIngestSyncMode, subState Redis
 	}
 }
 
-func (r *RedisIngestRunner) pauseAfterInboxWriteFailure(ctx context.Context, status string, err error) bool {
-	// 本地 inbox 写入失败时，暂停所有远端消费路径，避免继续消费后无法落库。
-	delay := r.failureBackoff.NextDelay()
-	r.recordError(status, err)
-	logrus.WithError(err).WithField("retry_after", delay.String()).Debug("redis ingest inbox write retry scheduled")
-	return r.sleep(ctx, delay)
+// writeInboxBatch 持有已从远端消费的这一批，直到事务提交或应用关停；不能退避后重新拉取。
+func (r *RedisIngestRunner) writeInboxBatch(ctx context.Context, source string, messages []string) error {
+	receivedAt := timeutil.NormalizeStorageTime(r.now())
+	messageCount := len(messages)
+	writer := r.writer
+	// refresh 通知只投递一次；写入重试仅重放原批次中的 usage。
+	if control, ok := writer.(*ControlAwareRedisInboxWriter); ok {
+		messages = control.filterUsageMessages(messages)
+		if len(messages) == 0 {
+			return nil
+		}
+		writer = control.delegate
+	}
+	for {
+		inserted, err := writer.Insert(ctx, source, messages, receivedAt)
+		if err == nil {
+			r.failureBackoff.Reset()
+			if source == RedisIngestSourceSubscribe {
+				r.recordAvailable(RedisIngestSyncModeSubscribe, RedisIngestSubStateSubscribeReceiving, "subscribing", inserted)
+			}
+			if logrus.IsLevelEnabled(logrus.DebugLevel) {
+				entry := logrus.WithFields(logrus.Fields{"source": source, "message_count": messageCount, "inserted_count": inserted})
+				if source == RedisIngestSourceSubscribe {
+					entry.Debug("redis subscribe messages received")
+				} else {
+					entry.Debug("redis ingest wrote usage messages")
+				}
+			}
+			return nil
+		}
+		status := "redis_inbox_write_failed"
+		if source == RedisIngestSourceHTTPPull {
+			status = "http_inbox_write_failed"
+		}
+		delay := r.failureBackoff.NextDelay()
+		r.recordError(status, err)
+		logrus.WithError(err).WithField("retry_after", delay.String()).Debug("redis ingest inbox write retry scheduled")
+		if !r.sleep(ctx, delay) {
+			return context.Canceled
+		}
+	}
 }
 
 func (r *RedisIngestRunner) recordAvailable(mode RedisIngestSyncMode, subState RedisIngestSubState, status string, count int) {

@@ -261,6 +261,7 @@ func TestCleanupRedisUsageInboxRemovesOldProcessedAndFailedRows(t *testing.T) {
 		{Source: testRedisInboxSource, RawMessage: `{"request_id":"discarded-old"}`, PoppedAt: now.AddDate(0, 0, -8)},
 		{Source: testRedisInboxSource, RawMessage: `{"request_id":"failed-recent"}`, PoppedAt: now.AddDate(0, 0, -6)},
 		{Source: testRedisInboxSource, RawMessage: `{"request_id":"pending-old"}`, PoppedAt: now.AddDate(0, 0, -10)},
+		{Source: testRedisInboxSource, RawMessage: `{"request_id":"decode-failed-old"}`, PoppedAt: now.AddDate(0, 0, -8)},
 	})
 	if err != nil {
 		t.Fatalf("InsertRedisUsageInboxMessages returned error: %v", err)
@@ -283,6 +284,9 @@ func TestCleanupRedisUsageInboxRemovesOldProcessedAndFailedRows(t *testing.T) {
 		t.Fatalf("seed recent failed row: %v", err)
 	}
 
+	if err := db.Model(&entities.RedisUsageInbox{}).Where("id = ?", rows[6].ID).Updates(map[string]any{"status": RedisUsageInboxStatusDecodeFailed, "updated_at": now.AddDate(0, 0, -8)}).Error; err != nil {
+		t.Fatalf("seed old decode failure: %v", err)
+	}
 	result, err := CleanupRedisUsageInbox(db, now)
 	if err != nil {
 		t.Fatalf("CleanupRedisUsageInbox returned error: %v", err)
@@ -299,7 +303,7 @@ func TestCleanupRedisUsageInboxRemovesOldProcessedAndFailedRows(t *testing.T) {
 	for _, row := range remaining {
 		remainingIDs = append(remainingIDs, row.ID)
 	}
-	expectedIDs := []int64{rows[1].ID, rows[4].ID, rows[5].ID}
+	expectedIDs := []int64{rows[1].ID, rows[2].ID, rows[4].ID, rows[5].ID}
 	if !slices.Equal(remainingIDs, expectedIDs) {
 		t.Fatalf("expected remaining ids %v, got %v", expectedIDs, remainingIDs)
 	}

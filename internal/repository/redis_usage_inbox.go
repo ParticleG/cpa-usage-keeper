@@ -191,8 +191,8 @@ func ListPendingRedisUsageInbox(db *gorm.DB, limit int) ([]entities.RedisUsageIn
 	return rows, nil
 }
 
-// CleanupRedisUsageInbox 清理已完成和失败的 Redis inbox 原始消息，pending 数据永远不在这里删除。
-// processed 保留到下一个本地日开始后才清理；decode_failed/process_failed/discarded 保留 7 天便于排查。
+// CleanupRedisUsageInbox 只清理终态消息，pending 和 process_failed 仍需重试。
+// processed 保留到下一个本地日开始后才清理；decode_failed/discarded 保留 7 天便于排查。
 func CleanupRedisUsageInbox(db *gorm.DB, now time.Time) (dto.RedisUsageInboxCleanupResult, error) {
 	localNow := now.In(time.Local)
 	localDayStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, time.Local)
@@ -206,7 +206,7 @@ func CleanupRedisUsageInbox(db *gorm.DB, now time.Time) (dto.RedisUsageInboxClea
 	}
 	result.ProcessedDeleted = processedDelete.RowsAffected
 
-	failedDelete := db.Where("status IN ? AND updated_at < ?", []string{RedisUsageInboxStatusDecodeFailed, RedisUsageInboxStatusProcessFailed, RedisUsageInboxStatusDiscarded}, failedCutoff).Delete(&entities.RedisUsageInbox{})
+	failedDelete := db.Where("status IN ? AND updated_at < ?", []string{RedisUsageInboxStatusDecodeFailed, RedisUsageInboxStatusDiscarded}, failedCutoff).Delete(&entities.RedisUsageInbox{})
 	if failedDelete.Error != nil {
 		return result, failedDelete.Error
 	}

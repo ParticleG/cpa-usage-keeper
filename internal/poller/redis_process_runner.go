@@ -60,6 +60,7 @@ func (r *RedisProcessRunner) Run(ctx context.Context) error {
 	defer r.setRunning(false)
 	// 启动日志说明本地处理循环已开始，与远端 ingest 日志区分。
 	logrus.WithField("interval", redisInboxProcessInterval.String()).Info("redis inbox process task started")
+	backoff := NewRedisIngestBackoff(redisInboxProcessInterval, 30*time.Second)
 	// 持续轮询本地 inbox。
 	for {
 		select {
@@ -70,20 +71,23 @@ func (r *RedisProcessRunner) Run(ctx context.Context) error {
 		}
 		// 每轮处理一次本地 inbox 批次。
 		result, err := r.ProcessOnce(ctx)
-		if err != nil && !errors.Is(err, ErrSyncCompletedWithWarnings) {
-			// 真正失败才按 error 日志输出；逐行重试或丢弃已经由 service 状态机负责，runner 不得重复告警。
-			if shouldLogRedisProcessBatchFailure(result, err) {
-				// 失败日志只输出统计字段，不输出 raw usage payload。
-				r.logBatchFailure(result, err)
+		failed := err != nil && !errors.Is(err, ErrSyncCompletedWithWarnings)
+		if failed && shouldLogRedisProcessBatchFailure(result, err) {
+			r.logBatchFailure(result, err)
+		}
+		delay := redisInboxProcessInterval
+		if failed || (result != nil && result.RetryPending) {
+			// 包括仅部分写入成功的批次，等待存储恢复后再继续处理。
+			delay = backoff.NextDelay()
+		} else {
+			backoff.Reset()
+			// 满批处理完且无待重试消息时，直接继续清空积压。
+			if result != nil && result.BatchFull {
+				continue
 			}
 		}
-		// 满批成功或满批 warning 说明本地 inbox 大概率仍有积压，立即进入下一轮 drain。
-		if shouldContinueRedisProcessImmediately(result, err) {
-			// 跳过 sleep 可以避免持续 backlog 被固定等待时间限制吞吐。
-			continue
-		}
 		// 空批、非满批或真正失败时等待下一轮处理，关停时可被 context 打断。
-		if !r.sleep(ctx, redisInboxProcessInterval) {
+		if !r.sleep(ctx, delay) {
 			return nil
 		}
 	}
@@ -107,30 +111,6 @@ func shouldLogRedisProcessBatchFailure(result *servicedto.RedisBatchSyncResult, 
 		return false
 	}
 	// 其它未被逐行生命周期接管的真实失败继续沿用原有批次错误日志。
-	return true
-}
-
-func shouldContinueRedisProcessImmediately(result *servicedto.RedisBatchSyncResult, err error) bool {
-	// 没有结果时无法确认 backlog，runner 保守进入 sleep。
-	if result == nil {
-		// nil result 多见于依赖错误或事务异常，不应忙循环。
-		return false
-	}
-	// 非满批说明本轮已经接近追平，runner 按 1 秒间隔低占用轮询。
-	if !result.BatchFull {
-		// 只在 service 明确报告满批时才跳过 sleep。
-		return false
-	}
-	// 部分成功中仍有待重试行时必须保留轮询间隔，不能把五次机会在同一轮 backlog drain 中耗尽。
-	if result.RetryPending {
-		return false
-	}
-	// 真正失败时立即重试容易形成 busy loop，必须保留 sleep/backoff 空间。
-	if err != nil && !errors.Is(err, ErrSyncCompletedWithWarnings) {
-		// completed_with_warnings 代表部分成功，仍允许满批 drain 继续。
-		return false
-	}
-	// 满批且非真正失败时立即处理下一批，提升持续 backlog 吞吐。
 	return true
 }
 

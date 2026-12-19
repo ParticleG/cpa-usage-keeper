@@ -81,11 +81,14 @@ func (w *ControlAwareRedisInboxWriter) Insert(ctx context.Context, source string
 	if w == nil || w.delegate == nil {
 		return 0, fmt.Errorf("redis inbox writer delegate is nil")
 	}
-	if len(messages) == 0 {
-		// 空批次保持 no-op，不把空 slice 继续委托给底层 writer。
+	usageMessages := w.filterUsageMessages(messages)
+	if len(usageMessages) == 0 {
 		return 0, nil
 	}
+	return w.delegate.Insert(ctx, source, usageMessages, receivedAt)
+}
 
+func (w *ControlAwareRedisInboxWriter) filterUsageMessages(messages []string) []string {
 	// usageMessages 只在遇到需过滤消息时创建，usage-only 热路径直接委托原 slice。
 	var usageMessages []string
 	filtered := false
@@ -125,16 +128,9 @@ func (w *ControlAwareRedisInboxWriter) Insert(ctx context.Context, source string
 		}
 	}
 	if !filtered {
-		// usage-only 批次保持原 slice，减少高吞吐路径上的分配和 string header 拷贝。
-		return w.delegate.Insert(ctx, source, messages, receivedAt)
+		return messages
 	}
-	// 整批都是控制消息时不调用底层 writer，避免空事务。
-	if len(usageMessages) == 0 {
-		return 0, nil
-	}
-
-	// 非控制消息原样委托给原 writer，保持三种 usage 获取路径的落库语义。
-	return w.delegate.Insert(ctx, source, usageMessages, receivedAt)
+	return usageMessages
 }
 
 func cloneUsagePrefix(messages []string, end int) []string {

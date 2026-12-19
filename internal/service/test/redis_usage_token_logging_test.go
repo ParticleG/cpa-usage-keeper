@@ -62,8 +62,9 @@ func TestMixedBatchDoesNotWarnBeforeUnknownExecutorIsDiscarded(t *testing.T) {
 
 func TestUnknownExecutorOnlyWarnsAfterConfirmedDiscard(t *testing.T) {
 	db := openUsageServiceTestDatabase(t)
-	lookupErr := errors.New("injected repeated token identity lookup failure")
-	registerTokenIdentityTypeLookupCallback(t, db, lookupErr)
+	if err := db.Exec(`CREATE TRIGGER reject_invalid_event BEFORE INSERT ON usage_events BEGIN SELECT RAISE(ABORT, 'invalid data'); END`).Error; err != nil {
+		t.Fatal(err)
+	}
 	_, err := repository.InsertRedisUsageInboxMessages(db, []repodto.RedisInboxInsert{{
 		Source:     "usage",
 		RawMessage: `{"timestamp":"2026-07-14T08:00:00Z","provider":"Unknown","auth_type":"api_key","auth_index":"secret-retry","model":"future-model","execution_id":"fixture-execution","request_id":"discarded-future","executor_type":"FutureExecutor","tokens":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}`,
@@ -76,8 +77,15 @@ func TestUnknownExecutorOnlyWarnsAfterConfirmedDiscard(t *testing.T) {
 	logs := captureTokenProcessorLogs(t)
 	syncService := service.NewSyncServiceWithOptions(db, service.SyncServiceOptions{PricingCatalog: emptyPricingCatalogForTest(), BaseURL: "https://cpa.example.com"})
 	for attempt := 1; attempt <= 5; attempt++ {
-		if _, processErr := syncService.ProcessRedisUsageInbox(context.Background()); processErr == nil || !strings.Contains(processErr.Error(), lookupErr.Error()) {
-			t.Fatalf("attempt %d expected identity lookup failure, got %v", attempt, processErr)
+		result, processErr := syncService.ProcessRedisUsageInbox(context.Background())
+		if processErr == nil || !strings.Contains(processErr.Error(), "invalid data") {
+			t.Fatalf("attempt %d expected rejected data, got %v", attempt, processErr)
+		}
+		if attempt < 5 && (!result.RetryPending || result.DiscardedRows != 0) {
+			t.Fatalf("attempt %d expected retry, got %+v", attempt, result)
+		}
+		if attempt == 5 && (result.RetryPending || result.DiscardedRows != 1) {
+			t.Fatalf("expected one terminal failure, got %+v", result)
 		}
 	}
 

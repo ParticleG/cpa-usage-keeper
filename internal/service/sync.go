@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -19,6 +20,8 @@ import (
 	"cpa-usage-keeper/internal/timeutil"
 
 	servicedto "cpa-usage-keeper/internal/service/dto"
+
+	"github.com/mattn/go-sqlite3"
 	"github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 	"gorm.io/plugin/dbresolver"
@@ -176,7 +179,7 @@ func (s *SyncService) ProcessRedisUsageInbox(ctx context.Context) (*servicedto.R
 	// Write clause 后重新创建 session，既保留 writer 选择，又保证每个仓储调用从干净 Statement 开始，不继承上一条查询条件。
 	writeDB := s.db.Clauses(dbresolver.Write).Session(&gorm.Session{Context: ctx})
 	fetchedAt := timeutil.NormalizeStorageTime(s.now())
-	// process_failed 也在这里重试，避免临时 SQLite 锁或短暂解析外问题导致数据永久卡住。
+	// 存储故障时消息保留原状态，恢复后与尚未达到上限的数据错误一起重试。
 	processableRows, err := repository.ListProcessableRedisUsageInbox(writeDB, redisInboxProcessLimit)
 	if err != nil {
 		// 列表失败时没有可靠取出行，返回 0 行失败结果供 runner 保守等待。
@@ -294,7 +297,7 @@ func (s *SyncService) CleanupStorage(ctx context.Context) error {
 }
 
 // processRedisInboxRows 只从已落库的原始消息解码和写入事件，坏消息会标记为 decode_failed，不阻塞同批其它数据。
-// 可解码但入库失败的消息标记为 process_failed，后续 ProcessRedisUsageInbox 会按 id 顺序重试。
+// 只有明确的数据错误才计入 process_failed；查询或存储故障不消耗消息的重试次数。
 func (s *SyncService) processRedisInboxRows(ctx context.Context, writeDB *gorm.DB, inboxRows []entities.RedisUsageInbox, fetchedAt time.Time) (*servicedto.RedisBatchSyncResult, error) {
 	logrus.WithField("row_count", len(inboxRows)).Debug("redis usage inbox processing started")
 	// processedRows 记录本轮实际取出的原始 inbox 行数，包含后续 decode_failed/process_failed 行。
@@ -339,7 +342,7 @@ func (s *SyncService) processRedisInboxRows(ctx context.Context, writeDB *gorm.D
 		return result, nil
 	}
 	// executor-first 归一化会保留已知 executor 的 ready 结果，并只为 unresolved 事件查询 identity。
-	normalizedItems, unresolvedIndexes, typeErr := normalizeRedisUsageEventsDetailed(ctx, writeDB, events)
+	normalizedItems, typeErr := normalizeRedisUsageEventsDetailed(ctx, writeDB, events)
 	readyRows := make([]entities.RedisUsageInbox, 0, len(events))
 	readyEvents := make([]entities.UsageEvent, 0, len(events))
 	// headerSnapshots 只保存解码阶段创建的同一快照指针，不复制结构体或嵌套 quota 投影。
@@ -368,12 +371,9 @@ func (s *SyncService) processRedisInboxRows(ctx context.Context, writeDB *gorm.D
 	}
 	failureCounts := redisInboxFailureCounts{}
 	if typeErr != nil {
-		// identity 查询错误只影响真正依赖该查询的 unresolved 行，已知 executor ready 行继续处理。
-		unresolvedRows := make([]entities.RedisUsageInbox, 0, len(unresolvedIndexes))
-		for _, index := range unresolvedIndexes {
-			unresolvedRows = append(unresolvedRows, validRows[index])
-		}
-		failureCounts = markRedisInboxRowsProcessFailed(writeDB, unresolvedRows, typeErr)
+		// 无法查询 identity 不代表消息有错；已知 executor 仍能独立提交。
+		failureCounts.deferred = true
+		logrus.WithError(typeErr).WithField("row_count", len(events)-len(readyEvents)).Warn("redis usage identity resolution deferred")
 		if len(readyEvents) == 0 {
 			// 本批没有任何可独立提交的 ready 事件时保持原有 failed 语义，等待 unresolved 重试。
 			logTokenProcessingBatch(normalizedItems, "failed", processedRows, 0, len(decodeErrs), failureCounts)
@@ -390,11 +390,12 @@ func (s *SyncService) processRedisInboxRows(ctx context.Context, writeDB *gorm.D
 	events = readyEvents
 	// 单批只固定一个已编译价格快照；普通改价可并发发布下一份，当前批次仍按原价写完。
 	feeResolver := s.pricingCatalog.NewResolver()
+	batchSize := len(events)
 	for index := range events {
 		fee := feeResolver.CalculateFee(repository.UsageEventCostSubject(events[index]))
 		if math.IsNaN(fee.TotalCostUSD) || math.IsInf(fee.TotalCostUSD, 0) {
 			feeErr := fmt.Errorf("calculate usage event fee: non-finite amount")
-			readyFailures := markRedisInboxRowsProcessFailed(writeDB, validRows, feeErr)
+			readyFailures := markRedisInboxRowsProcessFailed(writeDB, validRows[index:index+1], feeErr)
 			failureCounts = failureCounts.add(readyFailures)
 			failureResult := newRedisBatchSyncResult("failed", processedRows)
 			failureResult.RetryPending = failureCounts.requiresRetryWait()
@@ -403,33 +404,47 @@ func (s *SyncService) processRedisInboxRows(ctx context.Context, writeDB *gorm.D
 		}
 		events[index].CostUSD = &fee.TotalCostUSD
 		events[index].CostAvailable = &fee.Available
+		// 上次整批触发了数据约束，重试时在同一事务内逐条定位，避免好消息陪同坏消息一起被丢弃。
+		if validRows[index].Status == repository.RedisUsageInboxStatusProcessFailed {
+			batchSize = 1
+		}
 	}
 
 	// usage_events 入库和 inbox processed 标记必须同事务提交，避免标记失败后同一 inbox 重试造成重复事件。
 	logrus.WithField("event_count", len(events)).Debug("redis usage events persistence started")
-	var result *servicedto.SyncResult
+	result := servicedto.SyncResult{Status: "completed"}
+	var failedRows []entities.RedisUsageInbox
 	err := writeDB.Transaction(func(tx *gorm.DB) error {
-		var persistErr error
-		result, persistErr = s.persistRedisUsageEvents(tx, events)
-		if persistErr != nil {
-			return persistErr
-		}
-		// validRows 和 events 按同一循环 append，先固定一一对应关系，再由仓储层按 SQLite 变量上限分批标记。
-		processedUpdates := make([]repository.RedisUsageInboxProcessedUpdate, 0, len(validRows))
-		for i, row := range validRows {
-			processedUpdates = append(processedUpdates, repository.RedisUsageInboxProcessedUpdate{ID: row.ID, EventKey: events[i].EventKey})
-		}
-		// 所有子批次仍在当前外层事务内；任意标记失败都会连同 usage_events 和前序标记一起回滚。
-		if markErr := repository.MarkRedisUsageInboxProcessedBatch(tx, processedUpdates, fetchedAt); markErr != nil {
-			return fmt.Errorf("mark redis usage inbox processed: %w", markErr)
+		for start := 0; start < len(events); start += batchSize {
+			end := start + batchSize
+			rows := validRows[start:end]
+			batch, persistErr := s.persistRedisUsageEvents(tx, events[start:end])
+			if persistErr != nil {
+				failedRows = rows
+				return persistErr
+			}
+			result.InsertedEvents += batch.InsertedEvents
+			result.DedupedEvents += batch.DedupedEvents
+			processedUpdates := make([]repository.RedisUsageInboxProcessedUpdate, 0, len(rows))
+			for i, row := range rows {
+				processedUpdates = append(processedUpdates, repository.RedisUsageInboxProcessedUpdate{ID: row.ID, EventKey: events[start+i].EventKey})
+			}
+			if markErr := repository.MarkRedisUsageInboxProcessedBatch(tx, processedUpdates, fetchedAt); markErr != nil {
+				failedRows = rows
+				return fmt.Errorf("mark redis usage inbox processed: %w", markErr)
+			}
 		}
 		return nil
 	})
-	// 事务错误或未产出持久化结果时统一走失败路径，避免两个等价分支后续漂移。
-	if err != nil || result == nil {
-		// 有具体错误时把可重试行标成 process_failed，异常空结果也复用同一保守返回。
-		readyFailures := markRedisInboxRowsProcessFailed(writeDB, validRows, err)
-		failureCounts = failureCounts.add(readyFailures)
+	if err != nil {
+		// 正向识别数据错误。磁盘满、锁冲突、I/O、提交失败等情况不再向故障库逐行写回。
+		var sqliteErr sqlite3.Error
+		if len(failedRows) > 0 && errors.As(err, &sqliteErr) && (sqliteErr.Code == sqlite3.ErrConstraint || sqliteErr.Code == sqlite3.ErrMismatch || sqliteErr.Code == sqlite3.ErrTooBig) {
+			failureCounts = failureCounts.add(markRedisInboxRowsProcessFailed(writeDB, failedRows, err))
+		} else {
+			failureCounts.deferred = true
+			logrus.WithError(err).WithField("row_count", len(validRows)).Warn("redis usage inbox persistence deferred")
+		}
 		// 失败返回仍保留本轮已取行数，但不允许 runner 立即忙循环。
 		logTokenProcessingBatch(normalizedItems, "failed", processedRows, 0, len(decodeErrs), failureCounts)
 		failureResult := newRedisBatchSyncResult("failed", processedRows)
@@ -539,7 +554,7 @@ type normalizedUsageEvent struct {
 	ready      bool
 }
 
-func normalizeRedisUsageEventsDetailed(ctx context.Context, db *gorm.DB, events []entities.UsageEvent) ([]normalizedUsageEvent, []int, error) {
+func normalizeRedisUsageEventsDetailed(ctx context.Context, db *gorm.DB, events []entities.UsageEvent) ([]normalizedUsageEvent, error) {
 	// 结果切片与输入索引一一对应，后续 row/event/snapshot 分区不依赖 append 顺序猜测。
 	items := make([]normalizedUsageEvent, len(events))
 	unresolvedIndexes := make([]int, 0)
@@ -548,12 +563,7 @@ func normalizeRedisUsageEventsDetailed(ctx context.Context, db *gorm.DB, events 
 		// 已知 executor 保持原合同；未匹配时先尝试完整 accounting，再查询凭证 identity。
 		resolution, err := tokenprocessor.ResolveExecutorWithBreakdown(event.ExecutorType, tokenValuesFromUsageEvent(event), event.AccountingVersion, event.TokenBreakdown)
 		if err != nil {
-			// registry 错误影响全部事件，返回所有索引让调用方按 process_failed 保守处理。
-			allIndexes := make([]int, len(events))
-			for itemIndex := range events {
-				allIndexes[itemIndex] = itemIndex
-			}
-			return items, allIndexes, err
+			return items, err
 		}
 		// unresolved 槽位也保存初始 resolution，identity 查询失败时仍能统计和记录 unknown executor。
 		items[index] = normalizedUsageEvent{event: event, resolution: resolution}
@@ -569,13 +579,13 @@ func normalizeRedisUsageEventsDetailed(ctx context.Context, db *gorm.DB, events 
 
 	if len(unresolvedEvents) == 0 {
 		// 全部事件已解决时完全跳过 usage_identities 查询。
-		return items, nil, nil
+		return items, nil
 	}
 	// unresolved 仍按 auth_type+auth_index、active→deleted、每组 500 条执行现有批量查询。
 	resolver, err := buildUsageEventTypeResolver(ctx, db, unresolvedEvents)
 	if err != nil {
-		// 返回已完成 ready 槽位和准确 unresolved 索引，调用方可以部分提交而不重复成功事件。
-		return items, unresolvedIndexes, err
+		// 返回已完成 ready 槽位，调用方可以部分提交而不重复成功事件。
+		return items, err
 	}
 
 	for unresolvedPosition, event := range unresolvedEvents {
@@ -592,11 +602,11 @@ func normalizeRedisUsageEventsDetailed(ctx context.Context, db *gorm.DB, events 
 		// ResolveIdentity 内部再次保证 executor 优先，并只授予 identity_hint 而非 parser_contract。
 		resolution, resolveErr := tokenprocessor.ResolveIdentity(event.ExecutorType, identityType)
 		if resolveErr != nil {
-			return items, unresolvedIndexes, resolveErr
+			return items, resolveErr
 		}
 		items[index] = processResolvedUsageEvent(event, resolution)
 	}
-	return items, nil, nil
+	return items, nil
 }
 
 func processResolvedUsageEvent(event entities.UsageEvent, resolution tokenprocessor.HandlerResolution) normalizedUsageEvent {
@@ -952,9 +962,9 @@ func insertRedisInboxMessages(db *gorm.DB, source string, messages []string, pop
 
 // redisInboxFailureCounts 同时保存批次计数与逐行真实状态，避免重试判断和事件日志各自猜测数据库结果。
 type redisInboxFailureCounts struct {
-	processFailed   int
-	discarded       int
-	statusUncertain bool
+	processFailed int
+	discarded     int
+	deferred      bool
 }
 
 func (counts redisInboxFailureCounts) add(other redisInboxFailureCounts) redisInboxFailureCounts {
@@ -962,13 +972,13 @@ func (counts redisInboxFailureCounts) add(other redisInboxFailureCounts) redisIn
 	counts.processFailed += other.processFailed
 	counts.discarded += other.discarded
 	// 任一行状态无法确认都必须传递到最终批次，不能被其它成功行或确认计数覆盖。
-	counts.statusUncertain = counts.statusUncertain || other.statusUncertain
+	counts.deferred = counts.deferred || other.deferred
 	return counts
 }
 
 func (counts redisInboxFailureCounts) requiresRetryWait() bool {
-	// 已确认 process_failed 表示确实要重试；状态未知则按“仍可能要重试”保守等待。
-	return counts.processFailed > 0 || counts.statusUncertain
+	// 已确认 process_failed、存储故障或状态未知时都要退避。
+	return counts.processFailed > 0 || counts.deferred
 }
 
 // markRedisInboxRowsProcessFailed 记录可重试处理失败；达到仓储阈值后会转为 discarded 并返回准确日志计数。
@@ -981,7 +991,7 @@ func markRedisInboxRowsProcessFailed(db *gorm.DB, rows []entities.RedisUsageInbo
 	for _, row := range rows {
 		if markErr := repository.MarkRedisUsageInboxProcessFailed(db, row.ID, err); markErr != nil {
 			// UPDATE 失败后数据库可能仍是 pending 或发生不确定提交，必须保留状态未知信号。
-			counts.statusUncertain = true
+			counts.deferred = true
 			logrus.WithError(markErr).WithField("inbox_id", row.ID).Warn("failed to mark redis usage inbox process failure")
 			continue
 		}
@@ -989,7 +999,7 @@ func markRedisInboxRowsProcessFailed(db *gorm.DB, rows []entities.RedisUsageInbo
 		var stored entities.RedisUsageInbox
 		if loadErr := db.First(&stored, row.ID).Error; loadErr != nil {
 			// UPDATE 成功但回读失败时无法判断是 process_failed 还是 discarded，必须保守等待且不猜测计数。
-			counts.statusUncertain = true
+			counts.deferred = true
 			logrus.WithError(loadErr).WithField("inbox_id", row.ID).Warn("failed to load redis usage inbox after process failure")
 			continue
 		}

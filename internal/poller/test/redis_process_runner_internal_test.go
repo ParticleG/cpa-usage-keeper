@@ -47,6 +47,23 @@ func TestRedisProcessRunnerSleepsUnlessFullBatchCanContinue(t *testing.T) {
 	}
 }
 
+func TestRedisProcessRunnerBacksOffUntilRecovery(t *testing.T) {
+	failed := redisProcessSyncerResult{result: &servicedto.RedisBatchSyncResult{Status: "failed", BatchFull: true, RetryPending: true}, err: errors.New("database or disk is full")}
+	partial := redisProcessSyncerResult{result: &servicedto.RedisBatchSyncResult{Status: "completed_with_warnings", BatchFull: true, RetryPending: true}, err: errors.New("database is locked")}
+	recovered := redisProcessSyncerResult{result: &servicedto.RedisBatchSyncResult{Status: "completed", BatchFull: true}}
+	syncer := &sequenceRedisProcessSyncer{results: []redisProcessSyncerResult{failed, partial, failed, failed, failed, failed, failed, recovered, failed}}
+	runner := poller.NewRedisProcessRunner(syncer)
+	var delays []time.Duration
+	setRedisProcessRunnerSleep(t, runner, func(_ context.Context, delay time.Duration) bool {
+		delays = append(delays, delay)
+		return syncer.calls < len(syncer.results)
+	})
+	if err := runner.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	requireDurations(t, delays, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second, 30 * time.Second, time.Second})
+}
+
 func TestRedisProcessRunnerDoesNotRepeatManagedRowFailureWarnings(t *testing.T) {
 	// 可重试行和已丢弃行都由 service 的逐行状态机负责，runner 不能再输出重复批次错误。
 	tests := []struct {

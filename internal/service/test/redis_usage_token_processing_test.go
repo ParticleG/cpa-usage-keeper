@@ -197,7 +197,7 @@ func TestProcessRedisUsageInboxCommitsReadyItemsWhenIdentityLookupFails(t *testi
 	if err := db.Order("id asc").Find(&storedRows, []int64{rows[0].ID, rows[1].ID}).Error; err != nil {
 		t.Fatalf("load inbox rows: %v", err)
 	}
-	if len(storedRows) != 2 || storedRows[0].Status != repository.RedisUsageInboxStatusProcessed || storedRows[1].Status != repository.RedisUsageInboxStatusProcessFailed || storedRows[1].AttemptCount != 1 {
+	if len(storedRows) != 2 || storedRows[0].Status != repository.RedisUsageInboxStatusProcessed || storedRows[1].Status != repository.RedisUsageInboxStatusPending || storedRows[1].AttemptCount != 0 {
 		t.Fatalf("expected ready processed and unresolved retryable, got %+v", storedRows)
 	}
 	if recent.calls != 1 || len(recent.events) != 1 || recent.events[0].EventKey != "ready-executor-event" {
@@ -207,27 +207,22 @@ func TestProcessRedisUsageInboxCommitsReadyItemsWhenIdentityLookupFails(t *testi
 		t.Fatalf("expected only committed ready snapshot, got calls=%d snapshots=%+v", headers.calls, headers.snapshots)
 	}
 
-	// 首次失败已经计一次；再处理四轮后 unresolved 行必须进入现有 discarded，成功行不能重复入库或重复通知。
-	for attempt := 2; attempt <= 5; attempt++ {
+	// 持续查询失败也不消耗数据错误的次数；成功行不能重复入库或重复通知。
+	for attempt := 2; attempt <= 6; attempt++ {
 		retryResult, retryErr := syncService.ProcessRedisUsageInbox(context.Background())
 		if retryErr == nil || !strings.Contains(retryErr.Error(), lookupErr.Error()) {
 			t.Fatalf("attempt %d expected identity lookup failure, got result=%+v err=%v", attempt, retryResult, retryErr)
 		}
-		// 第 2～4 次仍有待重试行；第五次确认丢弃后必须关闭等待并返回一个丢弃计数。
-		if attempt < 5 {
-			if retryResult == nil || !retryResult.RetryPending || retryResult.DiscardedRows != 0 {
-				t.Fatalf("attempt %d expected retry pending without discard, got %+v", attempt, retryResult)
-			}
-		} else if retryResult == nil || retryResult.RetryPending || retryResult.DiscardedRows != 1 {
-			t.Fatalf("attempt 5 expected one confirmed discard without retry pending, got %+v", retryResult)
+		if retryResult == nil || !retryResult.RetryPending || retryResult.DiscardedRows != 0 {
+			t.Fatalf("attempt %d expected retry pending without discard, got %+v", attempt, retryResult)
 		}
 	}
 	var unresolved entities.RedisUsageInbox
 	if err := db.First(&unresolved, rows[1].ID).Error; err != nil {
 		t.Fatalf("load unresolved inbox row: %v", err)
 	}
-	if unresolved.Status != repository.RedisUsageInboxStatusDiscarded || unresolved.AttemptCount != 5 {
-		t.Fatalf("expected unresolved row discarded after five attempts, got %+v", unresolved)
+	if unresolved.Status != repository.RedisUsageInboxStatusPending || unresolved.AttemptCount != 0 {
+		t.Fatalf("expected unresolved row retained, got %+v", unresolved)
 	}
 	assertTokenProcessorUsageEventCount(t, db, 1)
 	if recent.calls != 1 || headers.calls != 1 {
@@ -253,16 +248,12 @@ func TestProcessRedisUsageInboxWaitsWhenFailureStatusCannotBeConfirmed(t *testin
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			db := openUsageServiceTestDatabase(t)
-			lookupErr := errors.New("injected uncertain token identity lookup failure")
 			stateErr := errors.New("injected uncertain inbox state failure")
-			registerTokenIdentityTypeLookupCallback(t, db, lookupErr)
+			if err := db.Exec(`CREATE TRIGGER reject_invalid_event BEFORE INSERT ON usage_events BEGIN SELECT RAISE(ABORT, 'invalid data'); END`).Error; err != nil {
+				t.Fatal(err)
+			}
 			test.inject(t, db, stateErr)
 			_, err := repository.InsertRedisUsageInboxMessages(db, []repodto.RedisInboxInsert{
-				{
-					Source:     "usage",
-					RawMessage: `{"timestamp":"2026-07-14T08:00:00Z","provider":"OpenAI","auth_type":"api_key","auth_index":"ready-auth","model":"gpt-5.6","execution_id":"fixture-execution","request_id":"uncertain-ready","executor_type":"CodexExecutor","tokens":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}`,
-					PoppedAt:   time.Date(2026, 7, 14, 8, 0, 0, 0, time.UTC),
-				},
 				{
 					Source:     "usage",
 					RawMessage: `{"timestamp":"2026-07-14T08:00:01Z","provider":"Unknown","auth_type":"api_key","auth_index":"secret-uncertain","model":"future-model","execution_id":"fixture-execution","request_id":"uncertain-future","executor_type":"FutureExecutor","tokens":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}`,
@@ -275,11 +266,10 @@ func TestProcessRedisUsageInboxWaitsWhenFailureStatusCannotBeConfirmed(t *testin
 
 			logs := captureTokenProcessorLogs(t)
 			result, processErr := service.NewSyncServiceWithOptions(db, service.SyncServiceOptions{PricingCatalog: emptyPricingCatalogForTest(), BaseURL: "https://cpa.example.com"}).ProcessRedisUsageInbox(context.Background())
-			if processErr == nil || !strings.Contains(processErr.Error(), lookupErr.Error()) {
-				t.Fatalf("expected identity lookup warning, got result=%+v err=%v", result, processErr)
+			if processErr == nil || !strings.Contains(processErr.Error(), "invalid data") {
+				t.Fatalf("expected rejected data, got result=%+v err=%v", result, processErr)
 			}
-			// 满批 warning 是否等待最终只读取 RetryPending；状态不明时必须按“仍可能待重试”返回 true。
-			if result == nil || result.Status != "completed_with_warnings" || result.InsertedEvents != 1 || !result.RetryPending {
+			if result == nil || result.Status != "failed" || result.InsertedEvents != 0 || !result.RetryPending {
 				t.Fatalf("expected conservative wait after uncertain failure state, got %+v", result)
 			}
 
