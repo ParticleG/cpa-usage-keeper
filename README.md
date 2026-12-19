@@ -499,10 +499,12 @@ For Docker/Compose, keep `APP_HOST` empty; publish `127.0.0.1:8080:8080` for hos
 | `LOG_RETENTION_DAYS` | No | `7` | Combined-log history days, plus the current day; `0` disables cleanup. Error-only logs keep 30 history days plus the current day |
 | `BACKUP_ENABLED` | No | `true` | Enable scheduled database backups |
 | `BACKUP_INTERVAL` | No | `24h` | Database backup interval |
-| `BACKUP_RETENTION_DAYS` | No | `7` | Backup retention days |
+| `BACKUP_RETENTION_DAYS` | No | `1` | `1` keeps only the latest successful scheduled backup, even within a day. `>1` keeps all backups for that many local calendar days including today. `0` disables cleanup. |
 | `USAGE_RAW_RETENTION_DAYS` | No | `0` | Total raw-request retention in days; only archives are deleted. `0` retains archives forever; `>=90` enables cleanup. Negative values and `1–89` fall back to `0` with a warning without preventing startup |
 
 Raw requests are archived after 90 days and retained indefinitely by default; set `USAGE_RAW_RETENTION_DAYS>=90` to remove expired archives. Archives support exact historical subscription billing. Deleted records cannot support historical recalculation, and deletion may not immediately shrink the database file. See [storage and log details](./docs/configuration.md#storage-and-log-details).
+
+Scheduled backups are full SQLite snapshots stored as `.db.gz`. Keeper rotates old files only after verifying and publishing a new backup. Low disk space skips the backup without deleting previous files. See [disk requirements and restore commands](./docs/configuration.md#database-backups-and-restore).
 
 ### Rolling Back A Failed v1-to-v2 Upgrade
 

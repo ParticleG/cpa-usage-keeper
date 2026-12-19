@@ -83,7 +83,7 @@ func TestUsageOverviewSixDimensionsMergesStoredBucketsAndRestoresBackup(t *testi
 		}
 		backups++
 		var err error
-		backupPath, err = backupWriter.WriteDatabase(ctx, sqlDB, time.Now())
+		backupPath, err = backupWriter.WriteMigrationDatabase(ctx, sqlDB, time.Now())
 		return err
 	}}
 	if err := migration.Run(db, options); err != nil {

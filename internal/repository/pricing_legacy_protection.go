@@ -146,7 +146,7 @@ func ProtectPricingLegacyMigration(ctx context.Context, writer, reader *gorm.DB,
 	if err != nil {
 		return PricingLegacyBaseline{}, fmt.Errorf("open pricing backup reader: %w", err)
 	}
-	path, err := backup.NewWriter(absoluteBackupDir).WriteDatabase(ctx, readSQL, now)
+	path, err := backup.NewWriter(absoluteBackupDir).WriteMigrationDatabase(ctx, readSQL, now)
 	if err != nil {
 		return PricingLegacyBaseline{}, fmt.Errorf("write pricing legacy backup: %w", err)
 	}

@@ -1,6 +1,6 @@
 //go:build windows
 
-package repository
+package helper
 
 import (
 	"fmt"
@@ -8,7 +8,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func storageAvailableDiskBytes(path string) (uint64, error) {
+func AvailableDiskBytes(path string) (uint64, error) {
 	directoryName, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return 0, fmt.Errorf("encode disk path %s: %w", path, err)

@@ -79,8 +79,8 @@ func TestLoadFromEnvAppliesDefaults(t *testing.T) {
 	if cfg.BackupInterval != 24*time.Hour {
 		t.Fatalf("expected default backup interval 24h, got %s", cfg.BackupInterval)
 	}
-	if cfg.BackupRetentionDays != 7 {
-		t.Fatalf("expected default backup retention 7 days, got %d", cfg.BackupRetentionDays)
+	if cfg.BackupRetentionDays != 1 {
+		t.Fatalf("expected one backup by default, got %d", cfg.BackupRetentionDays)
 	}
 	if cfg.RequestTimeout != 30*time.Second {
 		t.Fatalf("expected default request timeout 30s, got %s", cfg.RequestTimeout)

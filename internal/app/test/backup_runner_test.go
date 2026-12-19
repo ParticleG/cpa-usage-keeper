@@ -3,6 +3,7 @@ package test
 import (
 	"context"
 	. "cpa-usage-keeper/internal/app"
+	"cpa-usage-keeper/internal/backup"
 	"errors"
 	"slices"
 	"strings"
@@ -113,7 +114,7 @@ func TestDatabaseBackupRunnerResumesIntervalSchedule(t *testing.T) {
 	}
 }
 
-func TestDatabaseBackupRunnerCleansAfterBackupFailure(t *testing.T) {
+func TestDatabaseBackupRunnerPreservesBackupsAfterFailure(t *testing.T) {
 	logs := captureAppInfoLogs(t)
 	writer := &databaseBackupWriterStub{err: errors.New("disk full")}
 	cleaner := &databaseBackupCleanerStub{}
@@ -131,12 +132,30 @@ func TestDatabaseBackupRunnerCleansAfterBackupFailure(t *testing.T) {
 	if writer.calls != 1 {
 		t.Fatalf("expected one database backup attempt, got %d", writer.calls)
 	}
-	if cleaner.calls != 1 {
-		t.Fatalf("expected cleanup after failed backup, got %d calls", cleaner.calls)
+	if cleaner.calls != 0 {
+		t.Fatalf("cleanup ran after failed backup: %d calls", cleaner.calls)
 	}
 	content := logs.String()
 	if !strings.Contains(content, "level=error") || !strings.Contains(content, "msg=\"database backup failed\"") {
 		t.Fatalf("expected database backup failure error log, got %q", content)
+	}
+}
+
+func TestDatabaseBackupRunnerSkipsLowSpaceWithoutRotatingOrSpinning(t *testing.T) {
+	logs := captureAppInfoLogs(t)
+	writer := &databaseBackupWriterStub{err: backup.ErrInsufficientSpace}
+	cleaner := &databaseBackupCleanerStub{}
+	runner := NewDatabaseBackupRunner(writer, cleaner, time.Hour, 1)
+	var delays []time.Duration
+	(*appTestField[func(context.Context, time.Duration) bool](runner, "sleep")) = func(_ context.Context, delay time.Duration) bool {
+		delays = append(delays, delay)
+		return len(delays) <= 4
+	}
+	if err := runner.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if cleaner.calls != 0 || writer.calls != 4 || delays[4] != time.Hour || !strings.Contains(logs.String(), "database backup skipped") {
+		t.Fatalf("low space: cleanups=%d attempts=%d delays=%v logs=%s", cleaner.calls, writer.calls, delays, logs.String())
 	}
 }
 
@@ -196,7 +215,7 @@ type databaseBackupCleanerStub struct {
 	retentionDays int
 }
 
-func (s *databaseBackupCleanerStub) Cleanup(retentionDays int, _ time.Time) (int, error) {
+func (s *databaseBackupCleanerStub) Cleanup(retentionDays int, _ string) (int, error) {
 	s.calls++
 	s.retentionDays = retentionDays
 	return 0, nil

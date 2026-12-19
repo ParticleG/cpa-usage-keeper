@@ -71,3 +71,32 @@ See the README's [storage, logs, and backups](../README.md#storage-logs-and-back
 - **Impact:** Deleted raw records cannot support historical recalculation, and the SQLite file may not immediately shrink.
 
 File logs use `cpa-usage-keeper-YYYY-MM-DD.log`. Error, fatal, and panic entries also go to `cpa-usage-keeper-error-YYYY-MM-DD.log`; error logs retain 30 previous local calendar dates plus the current date.
+
+## Database Backups And Restore
+
+Keeper writes scheduled full snapshots to `WORK_DIR/backups/YYYY-MM-DD/database_<timestamp>.db.gz`. It checks SQLite integrity, compresses the snapshot, then reads the entire gzip stream back and compares its SHA-256 digest with the snapshot before publishing. Only then does it rotate scheduled `.db` and `.db.gz` backups according to `BACKUP_RETENTION_DAYS`.
+
+Allow free space on the backup volume for the snapshot, a possibly incompressible archive (snapshot size + 1% + 4 KiB), and 1 GiB for ongoing writes. Keeper checks space before copying and again before compression. Low space or a failed backup leaves previous backups in place.
+
+Migration snapshots remain directly readable `.db` files. New `database_migration_*.db` files and the recorded v1 migration backup are exempt from rotation. Older unrecorded migration copies have the same names as scheduled backups. Copy any you need to keep outside `backups/` before the next scheduled backup. Insufficient space for a mandatory migration snapshot stops the migration.
+
+To restore, stop Keeper and keep the original data directory (including any WAL and SHM files). Set `backup` to your chosen snapshot and run from a writable directory with enough space for the uncompressed database:
+
+```sh
+(
+  set -eu
+  umask 077
+  backup='./data/backups/2026-04-16/database_20260416T040000.000000000.db.gz'
+  dir=$(mktemp -d ./keeper-restore.XXXXXXXX)
+  case "$backup" in
+    *.db.gz) gzip -dc -- "$backup" > "$dir/app.db" ;;
+    *.db) cp -- "$backup" "$dir/app.db" ;;
+    *) exit 1 ;;
+  esac
+  test -s "$dir/app.db"
+  test "$(sqlite3 -readonly "$dir/app.db" 'PRAGMA quick_check;')" = ok
+  printf 'OK: %s\n' "$dir"
+)
+```
+
+Only after `OK` appears, give Keeper access to the new directory and use it as `WORK_DIR` (or mount it at `/data`). Data received after the snapshot is not included. For failed upgrades, use the [rollback guide](./upgrading.md).

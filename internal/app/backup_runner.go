@@ -3,12 +3,14 @@ package app
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
 	"time"
 
 	"cpa-usage-keeper/internal/backup"
+
 	"github.com/sirupsen/logrus"
 )
 
@@ -17,7 +19,7 @@ type DatabaseBackupWriter interface {
 }
 
 type DatabaseBackupCleaner interface {
-	Cleanup(retentionDays int, now time.Time) (int, error)
+	Cleanup(retentionDays int, latest string) (int, error)
 }
 
 type DatabaseBackupHistory interface {
@@ -38,8 +40,13 @@ func (s *databaseBackupStore) WriteDatabase(ctx context.Context, backupAt time.T
 	return s.writer.WriteDatabase(ctx, s.db, backupAt)
 }
 
-func (s *databaseBackupStore) Cleanup(retentionDays int, now time.Time) (int, error) {
-	return s.writer.Cleanup(retentionDays, now)
+func (s *databaseBackupStore) Cleanup(retentionDays int, latest string) (int, error) {
+	// 旧版 M1 使用与定时备份相同的文件名，按已记录的路径保护它。
+	var migrationPath sql.NullString
+	if err := s.db.QueryRow(`SELECT backup_path FROM pricing_migration_state WHERE id = 1`).Scan(&migrationPath); err != nil {
+		return 0, fmt.Errorf("load protected migration backup: %w", err)
+	}
+	return backup.Cleanup(s.dir, retentionDays, latest, migrationPath.String)
 }
 
 func (s *databaseBackupStore) LastBackupAt() (time.Time, bool, error) {
@@ -109,16 +116,21 @@ func (r *DatabaseBackupRunner) Run(ctx context.Context) error {
 			return nil
 		}
 		backupAt := r.now()
-		if _, err := r.writer.WriteDatabase(ctx, backupAt); err != nil {
-			logrus.WithError(err).Error("database backup failed")
+		path, err := r.writer.WriteDatabase(ctx, backupAt)
+		if err != nil {
+			if errors.Is(err, backup.ErrInsufficientSpace) {
+				logrus.WithError(err).Warn("database backup skipped")
+			} else {
+				logrus.WithError(err).Error("database backup failed")
+			}
 			r.retryAttempts++
 			r.pendingRetry = r.retryAttempts <= 3
-		} else {
-			r.lastBackupAt = backupAt
-			r.retryAttempts = 0
-			r.pendingRetry = false
+			continue
 		}
-		r.cleanup(backupAt)
+		r.lastBackupAt = backupAt
+		r.retryAttempts = 0
+		r.pendingRetry = false
+		r.cleanup(path)
 	}
 }
 
@@ -129,6 +141,10 @@ func (r *DatabaseBackupRunner) nextDelay(now time.Time) time.Duration {
 	if r.usesDailySchedule() {
 		return r.nextDailyDelay(now)
 	}
+	// 重试耗尽后从本次失败起等待下一个间隔，避免按已过期的历史记录空转。
+	if r.retryAttempts > 0 {
+		return r.interval
+	}
 	lastBackupAt, ok := r.lastBackupAtFromHistory()
 	if !ok {
 		return 0
@@ -136,11 +152,11 @@ func (r *DatabaseBackupRunner) nextDelay(now time.Time) time.Duration {
 	return lastBackupAt.Add(r.interval).Sub(now)
 }
 
-func (r *DatabaseBackupRunner) cleanup(now time.Time) {
+func (r *DatabaseBackupRunner) cleanup(latest string) {
 	if r.cleaner == nil || r.retentionDays <= 0 {
 		return
 	}
-	if _, err := r.cleaner.Cleanup(r.retentionDays, now); err != nil {
+	if _, err := r.cleaner.Cleanup(r.retentionDays, latest); err != nil {
 		logrus.WithError(err).Error("database backup cleanup failed")
 	}
 }

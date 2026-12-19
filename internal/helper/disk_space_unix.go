@@ -1,6 +1,6 @@
 //go:build !windows
 
-package repository
+package helper
 
 import (
 	"fmt"
@@ -8,7 +8,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func storageAvailableDiskBytes(path string) (uint64, error) {
+func AvailableDiskBytes(path string) (uint64, error) {
 	var stats unix.Statfs_t
 	if err := unix.Statfs(path, &stats); err != nil {
 		return 0, fmt.Errorf("load available disk space for %s: %w", path, err)

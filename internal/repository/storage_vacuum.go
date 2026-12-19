@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 
+	"cpa-usage-keeper/internal/helper"
 	"cpa-usage-keeper/internal/repository/dto"
 
 	"gorm.io/gorm"
@@ -77,7 +78,7 @@ func maybeVacuumStorage(db *gorm.DB) (dto.StorageVacuumResult, error) {
 		result.SkippedReason = "database_path_unavailable"
 		return result, nil
 	}
-	availableDiskBytes, err := storageAvailableDiskBytes(filepath.Dir(databasePath))
+	availableDiskBytes, err := helper.AvailableDiskBytes(filepath.Dir(databasePath))
 	if err != nil {
 		result.SkippedReason = "disk_space_unavailable"
 		return result, nil

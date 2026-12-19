@@ -71,3 +71,32 @@ CPA + Keeper 联合部署模板也可从 `./keeper/.env` 读取配置；文件�
 - **影响：**删除的原始记录不能用于历史重算，SQLite 文件也不一定立即缩小。
 
 文件日志使用 `cpa-usage-keeper-YYYY-MM-DD.log`；error、fatal、panic 还写入 `cpa-usage-keeper-error-YYYY-MM-DD.log`，错误日志固定保留历史 30 个本地自然日及当天。
+
+## 数据库备份与恢复
+
+定时全量备份写入 `WORK_DIR/backups/YYYY-MM-DD/database_<时间戳>.db.gz`。Keeper 先检查 SQLite 快照完整性，再压缩、完整解压回读并比对快照的 SHA-256 摘要。验证通过并发布新备份后，才按 `BACKUP_RETENTION_DAYS` 清理旧的 `.db` 和 `.db.gz` 定时备份。
+
+备份盘须有足够空间同时存放快照和压缩包（按快照大小再加 1% 和 4 KiB 估算压缩包），另预留 1 GiB 给业务写入。复制前和压缩前都会检查空间。空间不足或备份失败时保留已有备份。
+
+迁移备份仍为可直接打开的 `.db`。新生成的 `database_migration_*.db` 和库中已记录的 v1 迁移备份不参与轮换。旧版未记录的迁移副本与定时备份同名，如需保留，请在下次定时备份前复制到 `backups/` 以外的位置。必需的迁移备份空间不足会中止迁移。
+
+恢复前停止 Keeper，保留原数据目录（含 WAL 和 SHM 文件）。将 `backup` 改为选定的备份路径，在可写且能容纳解压后数据库的目录执行：
+
+```sh
+(
+  set -eu
+  umask 077
+  backup='./data/backups/2026-04-16/database_20260416T040000.000000000.db.gz'
+  dir=$(mktemp -d ./keeper-restore.XXXXXXXX)
+  case "$backup" in
+    *.db.gz) gzip -dc -- "$backup" > "$dir/app.db" ;;
+    *.db) cp -- "$backup" "$dir/app.db" ;;
+    *) exit 1 ;;
+  esac
+  test -s "$dir/app.db"
+  test "$(sqlite3 -readonly "$dir/app.db" 'PRAGMA quick_check;')" = ok
+  printf 'OK: %s\n' "$dir"
+)
+```
+
+看到 `OK` 后，确保 Keeper 可读写输出的新目录，将其设为 `WORK_DIR`（Docker 挂载到 `/data`）再启动。恢复结果不含备份时点后的用量。升级失败时请遵循[回退指南](./upgrading.zh.md)。

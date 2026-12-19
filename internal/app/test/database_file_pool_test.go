@@ -2,12 +2,17 @@ package test
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"database/sql"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -320,10 +325,28 @@ func TestDatabaseBackupWaitsForFileWriterAndPreservesCommittedData(t *testing.T)
 	cfg.BackupEnabled = true
 	cfg.BackupDir = backupDir
 	cfg.BackupInterval = time.Hour
-	cfg.BackupRetentionDays = 7
+	cfg.BackupRetentionDays = 1
 	application := newDatabasePoolTestApp(t, cfg)
 	if application.BackupMaintenance == nil {
 		t.Fatal("expected backup maintenance runner")
+	}
+	// 旧版 M1 和普通定时备份同名，只有持久化的路径能区分。
+	oldDay := filepath.Join(backupDir, "2020-01-01")
+	if err := os.MkdirAll(oldDay, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	migration := filepath.Join(oldDay, "database_20200101T010000.000000000.db")
+	previous := filepath.Join(oldDay, "database_20200101T020000.000000000.db")
+	for _, path := range []string{migration, previous} {
+		if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, time.Unix(1, 0), time.Unix(1, 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := application.DB.Exec("UPDATE pricing_migration_state SET backup_path = ? WHERE id = 1", migration).Error; err != nil {
+		t.Fatal(err)
 	}
 	event := storedAppUsageEventFee(entities.UsageEvent{EventKey: "writer-backup-event", Model: "model-a", Timestamp: time.Now()}, 0, true)
 	if err := application.DB.Create(&event).Error; err != nil {
@@ -354,8 +377,8 @@ func TestDatabaseBackupWaitsForFileWriterAndPreservesCommittedData(t *testing.T)
 		if listErr != nil {
 			t.Fatalf("list backup files while writer is occupied: %v", listErr)
 		}
-		if len(files) != 0 {
-			t.Fatalf("expected backup to wait for writer, got files %v", files)
+		if !slices.Equal(files, []string{migration, previous}) {
+			t.Fatalf("expected backup to wait for writer without deleting previous files, got %v", files)
 		}
 		if time.Now().After(waitDeadline) {
 			t.Fatal("backup did not begin waiting for the occupied writer")
@@ -376,8 +399,32 @@ func TestDatabaseBackupWaitsForFileWriterAndPreservesCommittedData(t *testing.T)
 		t.Fatal("backup runner did not stop after cancellation")
 	}
 
-	// 最终备份文件可以通过硬只读入口打开，并包含 writer 已提交的数据。
-	backupDB, err := repository.OpenReadDatabase(config.Config{SQLitePath: backupPath})
+	if _, err := os.Stat(previous); !os.IsNotExist(err) {
+		t.Fatalf("ordinary backup was not rotated: %v", err)
+	}
+	if _, err := os.Stat(migration); err != nil {
+		t.Fatalf("lost migration backup: %v", err)
+	}
+	// 解压后通过硬只读入口打开，确认包含 writer 已提交的数据。
+	archive, err := os.Open(backupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	reader, err := gzip.NewReader(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := filepath.Join(t.TempDir(), "app.db")
+	if err := os.WriteFile(restored, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backupDB, err := repository.OpenReadDatabase(config.Config{SQLitePath: restored})
 	if err != nil {
 		t.Fatalf("open backup database: %v", err)
 	}
@@ -441,7 +488,7 @@ func holdDatabasePoolReaders(t *testing.T, readDB interface{ DB() (*sql.DB, erro
 }
 
 func waitForDatabaseBackupFile(t *testing.T, backupDir string) string {
-	// 用有界短轮询等待 runner 完成原子 rename，只接受最终 .db 文件而不是临时文件。
+	// 用有界短轮询等待 runner 完成原子 rename，只接受最终 .db.gz 文件。
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -449,8 +496,10 @@ func waitForDatabaseBackupFile(t *testing.T, backupDir string) string {
 		if err != nil {
 			t.Fatalf("list backup files: %v", err)
 		}
-		if len(files) > 0 {
-			return files[0]
+		for _, path := range files {
+			if strings.HasSuffix(path, ".db.gz") {
+				return path
+			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

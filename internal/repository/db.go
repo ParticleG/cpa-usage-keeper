@@ -152,7 +152,7 @@ func RunDatabaseMigrationsWithBackup(ctx context.Context, writer, backupSource *
 	}
 	migrationBackupWriter := backup.NewWriter(backupDir)
 	return migration.Run(writer.WithContext(ctx), migration.RunOptions{BeforeDestructiveMigration: func(hookCtx context.Context, version string) error {
-		backupPath, err := migrationBackupWriter.WriteDatabase(hookCtx, sqlDB, time.Now())
+		backupPath, err := migrationBackupWriter.WriteMigrationDatabase(hookCtx, sqlDB, time.Now())
 		if err != nil {
 			return err
 		}

@@ -83,7 +83,7 @@ type Config struct {
 	BackupDir string
 	// BackupInterval 是两次备份写入之间的最小间隔。
 	BackupInterval time.Duration
-	// BackupRetentionDays 是备份文件保留天数。
+	// BackupRetentionDays 为 1 时仅保留最新成功的定时备份，0 不清理，大于 1 按自然日保留。
 	BackupRetentionDays int
 	// UsageRawRetentionDays 是原始请求总保留天数；0 永久保留，仅清理归档表。
 	UsageRawRetentionDays int
@@ -195,7 +195,7 @@ func Load(options LoadOptions) (*Config, error) {
 		return nil, fmt.Errorf("BACKUP_INTERVAL must be positive")
 	}
 
-	backupRetentionDays, err := getInt("BACKUP_RETENTION_DAYS", 7)
+	backupRetentionDays, err := getInt("BACKUP_RETENTION_DAYS", 1)
 	if err != nil {
 		return nil, err
 	}

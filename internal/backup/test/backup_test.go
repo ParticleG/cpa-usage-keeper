@@ -1,13 +1,16 @@
 package test
 
 import (
+	"compress/gzip"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -36,16 +39,52 @@ func TestWriterWriteDatabaseBacksUpSQLiteDatabase(t *testing.T) {
 	if filepath.Dir(path) != filepath.Join(root, "2026-04-16") {
 		t.Fatalf("unexpected backup directory: %s", path)
 	}
-	if filepath.Ext(path) != ".db" || !strings.HasPrefix(filepath.Base(path), "database_") {
+	if !strings.HasSuffix(path, ".db.gz") || !strings.HasPrefix(filepath.Base(path), "database_") {
 		t.Fatalf("unexpected backup file name: %s", filepath.Base(path))
 	}
-	backupDB := openTestSQLiteDB(t, path)
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(path) {
+		t.Fatalf("expected only the compressed backup, got %v, %v", entries, err)
+	}
+	backupDB := restoreBackup(t, path)
 	var name string
 	if err := backupDB.QueryRow(`SELECT name FROM records WHERE id = 1`).Scan(&name); err != nil {
 		t.Fatalf("query backup row: %v", err)
 	}
 	if name != "saved" {
 		t.Fatalf("expected backed up row name saved, got %q", name)
+	}
+}
+
+func TestWriterWriteDatabaseRejectsInvalidSnapshotBeforePublication(t *testing.T) {
+	source := newSourceDatabase(t)
+	source.SetMaxOpenConns(1)
+	writer := backup.NewWriter(t.TempDir())
+	now := time.Date(2026, 4, 16, 12, 0, 0, 0, time.Local)
+	if _, err := source.Exec(`INSERT INTO records(name) VALUES ('saved')`); err != nil {
+		t.Fatal(err)
+	}
+	previous, err := writer.WriteDatabase(t.Context(), source, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// SQLite 在线复制能成功，但独立打开快照后的 quick_check 必须拒绝坏数据。
+	if _, err := source.Exec(`CREATE TABLE invalid(v INTEGER);
+		PRAGMA writable_schema=ON;
+		UPDATE sqlite_master SET rootpage=(SELECT rootpage FROM sqlite_master WHERE name='records') WHERE name='invalid';
+		PRAGMA writable_schema=OFF`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.WriteDatabase(t.Context(), source, now.Add(time.Hour)); err == nil || !strings.Contains(err.Error(), "verify SQLite snapshot") {
+		t.Fatalf("expected SQLite integrity rejection, got %v", err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(previous))
+	if err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(previous) {
+		t.Fatalf("expected only the previous backup, got %v, %v", entries, err)
+	}
+	var name string
+	if err := restoreBackup(t, previous).QueryRow("SELECT name FROM records").Scan(&name); err != nil || name != "saved" {
+		t.Fatalf("failed to restore previous backup: %q, %v", name, err)
 	}
 }
 
@@ -190,7 +229,7 @@ func TestWriterWriteDatabaseFromReadOnlyPoolFinishesDuringWrites(t *testing.T) {
 	if committed.Load() == 0 {
 		t.Fatal("writer did not commit while backup used the separate reader pool")
 	}
-	backupDB := openTestSQLiteDB(t, backupOutcome.path)
+	backupDB := restoreBackup(t, backupOutcome.path)
 	var count, paddingLength int
 	if err := backupDB.QueryRow(`SELECT count(*) FROM records`).Scan(&count); err != nil {
 		t.Fatal(err)
@@ -303,41 +342,52 @@ func TestWriterWriteDatabaseValidatesInputs(t *testing.T) {
 }
 
 func TestCleanupRetention(t *testing.T) {
-	previousLocal := time.Local
-	time.Local = time.FixedZone("Test/Local", 8*60*60)
-	t.Cleanup(func() { time.Local = previousLocal })
-
 	for _, tc := range []struct {
-		name          string
-		retention     int
-		now           time.Time
-		expired, keep string
+		name      string
+		retention int
+		remaining []int
 	}{
-		{"expired directory", 3, time.Date(2026, 4, 16, 12, 0, 0, 0, time.UTC), "2026-04-10", "2026-04-15"},
-		{"local day boundary", 1, time.Date(2026, 4, 16, 0, 30, 0, 0, time.Local), "2026-04-15", "2026-04-16"},
-		{"inclusive retention count", 7, time.Date(2026, 4, 16, 4, 30, 0, 0, time.Local), "2026-04-09", "2026-04-10"},
+		{"disabled", 0, []int{0, 1, 2, 3, 4}},
+		{"latest only, including same day", 1, []int{4}},
+		{"three local days inclusive", 3, []int{1, 2, 3, 4}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
-			for _, day := range []string{tc.expired, tc.keep} {
-				dir := filepath.Join(root, day)
-				if err := os.MkdirAll(dir, 0o700); err != nil {
+			files := []string{
+				"2026-04-13/database_20260413T235959.000000000.db.gz",
+				"2026-04-14/database_20260414T000000.000000000.db",
+				"2026-04-16/database_20260416T010000.000000000.db",
+				"2026-04-16/database_20260416T020000.000000000.db.gz",
+				"2026-04-16/database_20260416T030000.000000000.db.gz",
+			}
+			protected := []string{
+				"2026-04-10/database_20260410T010000.000000000.db",
+				"2026-04-10/database_migration_20260410T020000.000000000.db",
+				"2026-04-10/manual.db",
+			}
+			for _, path := range slices.Concat(files, protected) {
+				path = filepath.Join(root, path)
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(filepath.Join(dir, "database.db"), []byte("backup"), 0o600); err != nil {
+				if err := os.WriteFile(path, []byte("backup"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
-			removed, err := backup.Cleanup(root, tc.retention, tc.now)
-			if err != nil || removed != 1 {
-				t.Fatalf("Cleanup = %d, %v; want one removed directory", removed, err)
+			removed, err := backup.Cleanup(root, tc.retention, filepath.Join(root, files[4]), filepath.Join(root, protected[0]))
+			if err != nil || removed != len(files)-len(tc.remaining) {
+				t.Fatalf("Cleanup = %d, %v", removed, err)
 			}
-			files, err := backup.ListFiles(root)
-			if err != nil {
-				t.Fatal(err)
+			want := []string{}
+			for _, path := range protected {
+				want = append(want, filepath.Join(root, path))
 			}
-			if len(files) != 1 || filepath.Base(filepath.Dir(files[0])) != tc.keep {
-				t.Fatalf("remaining files = %v, want only %s", files, tc.keep)
+			for _, i := range tc.remaining {
+				want = append(want, filepath.Join(root, files[i]))
+			}
+			got, err := backup.ListFiles(root)
+			if err != nil || !slices.Equal(got, want) {
+				t.Fatalf("remaining files = %v, %v; want %v", got, err, want)
 			}
 		})
 	}
@@ -353,27 +403,56 @@ func TestListFilesReturnsDatabaseBackups(t *testing.T) {
 	if err := os.WriteFile(databasePath, []byte("db"), 0o600); err != nil {
 		t.Fatalf("write db backup: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dayDir, "snapshot.json"), []byte("json"), 0o600); err != nil {
-		t.Fatalf("write json backup: %v", err)
+	for _, name := range []string{"database.db.gz", "database.db.tmp", "database.db.gz.tmp", "snapshot.json"} {
+		if err := os.WriteFile(filepath.Join(dayDir, name), []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	files, err := backup.ListFiles(root)
 	if err != nil {
 		t.Fatalf("ListFiles returned error: %v", err)
 	}
-	if len(files) != 1 || files[0] != databasePath {
-		t.Fatalf("expected only database backup, got %+v", files)
+	if !slices.Equal(files, []string{databasePath, databasePath + ".gz"}) {
+		t.Fatalf("expected only finalized database backups, got %+v", files)
 	}
 }
 
 func TestCleanupIgnoresMissingDirectory(t *testing.T) {
-	removed, err := backup.Cleanup(filepath.Join(t.TempDir(), "missing"), 30, time.Now())
+	root := filepath.Join(t.TempDir(), "missing")
+	removed, err := backup.Cleanup(root, 30, filepath.Join(root, "2026-04-16", "database_20260416T030000.000000000.db.gz"), "")
 	if err != nil {
 		t.Fatalf("Cleanup returned error: %v", err)
 	}
 	if removed != 0 {
 		t.Fatalf("expected 0 removed directories, got %d", removed)
 	}
+}
+
+func restoreBackup(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	reader, err := gzip.NewReader(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	restored := filepath.Join(t.TempDir(), "app.db")
+	out, err := os.Create(restored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(out, reader); err != nil {
+		t.Fatal(err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return openReadOnlySQLiteDB(t, restored)
 }
 
 func openTestSQLiteDB(t *testing.T, path string) *sql.DB {
