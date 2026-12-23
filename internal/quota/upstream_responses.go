@@ -93,6 +93,19 @@ func (c upstreamResponseRecordingCaller) FetchPluginQuota(ctx context.Context, p
 	return response, err
 }
 
+func (c upstreamResponseRecordingCaller) FetchGenericPluginQuota(ctx context.Context, binding pluginquota.Binding, authIndex string) (*pluginquota.Response, error) {
+	client, ok := c.ManagementClient.(genericPluginClient)
+	if !ok {
+		return nil, ErrUnsupportedType
+	}
+	response, err := client.FetchGenericPluginQuota(ctx, binding, authIndex)
+	if response != nil && response.StatusCode != 0 {
+		// Third-party plugin bodies are not safe to expose through task or cache diagnostics.
+		upstreamResponseCollectorFromContext(ctx).record(apicall.Request{Method: "POST", URL: response.Path}, &apicall.Response{StatusCode: response.StatusCode})
+	}
+	return response, err
+}
+
 func (c upstreamResponseRecordingCaller) FetchKimiCredentialMetadata(ctx context.Context, name string) (*credentials.KimiCredentialMetadata, error) {
 	reader, ok := c.ManagementClient.(kimiCredentialReader)
 	if !ok {

@@ -25,6 +25,8 @@ func NormalizeQuotaRows(output ProviderOutput) []QuotaRow {
 	switch result := output.Result.(type) {
 	case *pluginquota.Response:
 		return normalizePluginQuota(output.Provider, result)
+	case genericPluginGroups:
+		return genericPluginRows(result)
 	case AntigravityResult:
 		return normalizeAntigravityQuotaRows(result)
 	case *AntigravityResult:

@@ -26,7 +26,10 @@ export function credentialQuotaPanelItems(quotas: DisplayQuota[]): CredentialQuo
   for (const quota of quotas) {
     const groupKey = quota.groupKey?.trim() ?? ''
     const groupLabel = quota.groupLabel?.trim() ?? ''
-    if (quota.scope !== 'quota_group' || !ANTIGRAVITY_QUOTA_GROUP_KEYS.has(groupKey) || !groupLabel) {
+    const isGrouped = quota.scope === 'plugin_window'
+      ? Boolean(groupKey && groupLabel)
+      : quota.scope === 'quota_group' && ANTIGRAVITY_QUOTA_GROUP_KEYS.has(groupKey) && Boolean(groupLabel)
+    if (!isGrouped) {
       items.push({ kind: 'quota', quota, tooltipAlignRight: flatColumn === 1 })
       flatColumn = (flatColumn + 1) % 2
       continue

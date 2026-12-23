@@ -201,6 +201,54 @@ describe('credential compact card data', () => {
     expect(windows[2].querySelector('img')).toBeNull()
   })
 
+  it('renders generic plugin windows without remapping labels or merging same-named groups', async () => {
+    const identity = createSectionIdentity({ type: 'custom', plugin_quota_supported: true })
+    const rawQuotas: UsageQuotaRow[] = [
+      { key: 'plugin:0:0', scope: 'plugin_window', groupKey: 'plugin:0', groupLabel: 'Models', label: '5h', remainingFraction: 0.75, resetAt: '2099-10-30T09:33:19Z' },
+      { key: 'plugin:0:1', scope: 'plugin_window', groupKey: 'plugin:0', groupLabel: 'Models', label: 'Weekly', remainingFraction: 0 },
+      { key: 'plugin:1:0', scope: 'plugin_window', groupKey: 'plugin:1', groupLabel: 'Models', label: 'Weekly Fable', remainingFraction: 0.4 },
+      { key: 'plugin:2:0', scope: 'plugin_window', groupKey: 'plugin:2', label: 'Window', remainingFraction: 0.5 },
+      { key: 'plugin:2:1', scope: 'plugin_window', groupKey: 'plugin:2', label: 'rolling', remainingFraction: 0.6 },
+      { key: 'plugin:2:2', scope: 'plugin_window', groupKey: 'plugin:2', label: 'Unknown' },
+    ]
+    const row = buildCredentialRows([identity], new Map([[identity.identity, { id: identity.identity, quota: rawQuotas }]]))[0]
+    await act(async () => root.render(<CredentialQuotaPanel row={row} quotaUsageMode="current" variant="compact" timeZone="UTC" />))
+
+    const groups = Array.from(container.querySelectorAll('[data-quota-group]'))
+    expect(groups.map((group) => group.getAttribute('data-quota-group'))).toEqual(['plugin:0', 'plugin:1'])
+    expect(groups.map((group) => group.textContent)).toEqual([
+      expect.stringContaining('Models'),
+      expect.stringContaining('Models'),
+    ])
+    expect(groups[0].querySelectorAll('[data-quota-key]')).toHaveLength(2)
+    expect(groups[1].querySelectorAll('[data-quota-key]')).toHaveLength(1)
+    for (const [key, label, percent] of [
+      ['plugin:0:0', '5h', '75%'],
+      ['plugin:0:1', 'Weekly', '0%'],
+      ['plugin:1:0', 'Weekly Fable', '40%'],
+      ['plugin:2:0', 'Window', '50%'],
+      ['plugin:2:1', 'rolling', '60%'],
+    ]) {
+      const bar = container.querySelector(`[data-quota-key="${key}"]`)!
+      expect(bar.textContent).toContain(label)
+      expect(bar.textContent).toContain(percent)
+    }
+    expect(container.querySelector('[data-quota-key="plugin:2:0"]')?.closest('[data-quota-group]')).toBeNull()
+    expect(container.querySelector('[data-quota-key="plugin:2:2"]')).toBeNull()
+    expect(container.textContent).not.toContain('$0.00')
+  })
+
+  it('shows unavailable rather than zero for empty or unknown plugin quota', async () => {
+    const identity = createSectionIdentity({ type: 'custom', plugin_quota_supported: true })
+    for (const quota of [[], [{ key: 'plugin:0:0', scope: 'plugin_window', label: 'Window' }]]) {
+      const [row] = buildCredentialRows([identity], new Map([[identity.identity, { id: identity.identity, quota }]]))
+      await act(async () => root.render(<CredentialQuotaPanel row={row} quotaUsageMode="current" />))
+      expect(container.textContent).toContain('No quota data')
+      expect(container.querySelector('[data-quota-bar]')).toBeNull()
+      expect(container.textContent).not.toContain('0%')
+    }
+  })
+
   it('keeps the existing Antigravity canonical groups and flat fallback in the same order', async () => {
     const identity = createSectionIdentity({ type: 'antigravity', provider: 'antigravity' })
     const groupQuota = (key: string, label: string, groupKey: string, groupLabel: string) => quota(key, 18_000, {

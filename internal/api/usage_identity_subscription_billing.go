@@ -43,7 +43,7 @@ type subscriptionBillingRenewResponse struct {
 	Undo     subscriptionBillingSnapshot `json:"undo"`
 }
 
-func registerUsageIdentitySubscriptionBillingRoutes(router gin.IRoutes, usageIdentityProvider service.UsageIdentityProvider) {
+func registerUsageIdentitySubscriptionBillingRoutes(router gin.IRoutes, usageIdentityProvider service.UsageIdentityProvider, mapper identityMapper) {
 	manager, _ := usageIdentityProvider.(service.UsageIdentitySubscriptionBillingManager)
 	clock := subscriptionBillingClock(usageIdentityProvider)
 	// 四个写接口共用同一套身份解析和错误映射，处理函数只负责各自的请求体。
@@ -72,7 +72,7 @@ func registerUsageIdentitySubscriptionBillingRoutes(router gin.IRoutes, usageIde
 			writeSubscriptionBillingError(c, "update usage identity subscription billing failed", err)
 			return
 		}
-		c.JSON(http.StatusOK, mapUsageIdentityResponse(row, clock()))
+		c.JSON(http.StatusOK, mapper.response(row, clock()))
 	}))
 	router.DELETE("/usage/identities/:id/subscription-billing", handle(func(c *gin.Context, manager service.UsageIdentitySubscriptionBillingManager, id int64) {
 		row, err := manager.ClearUsageIdentitySubscriptionBilling(c.Request.Context(), id)
@@ -80,7 +80,7 @@ func registerUsageIdentitySubscriptionBillingRoutes(router gin.IRoutes, usageIde
 			writeSubscriptionBillingError(c, "clear usage identity subscription billing failed", err)
 			return
 		}
-		c.JSON(http.StatusOK, mapUsageIdentityResponse(row, clock()))
+		c.JSON(http.StatusOK, mapper.response(row, clock()))
 	}))
 	router.POST("/usage/identities/:id/subscription-billing/renew", handle(func(c *gin.Context, manager service.UsageIdentitySubscriptionBillingManager, id int64) {
 		var payload subscriptionBillingRenewRequest
@@ -93,7 +93,7 @@ func registerUsageIdentitySubscriptionBillingRoutes(router gin.IRoutes, usageIde
 			writeSubscriptionBillingError(c, "renew usage identity subscription billing failed", err)
 			return
 		}
-		c.JSON(http.StatusOK, subscriptionBillingRenewResponse{Identity: mapUsageIdentityResponse(row, clock()), Undo: mapSubscriptionBillingSnapshot(previous)})
+		c.JSON(http.StatusOK, subscriptionBillingRenewResponse{Identity: mapper.response(row, clock()), Undo: mapSubscriptionBillingSnapshot(previous)})
 	}))
 	router.POST("/usage/identities/:id/subscription-billing/undo", handle(func(c *gin.Context, manager service.UsageIdentitySubscriptionBillingManager, id int64) {
 		var payload subscriptionBillingUndoRequest
@@ -106,7 +106,7 @@ func registerUsageIdentitySubscriptionBillingRoutes(router gin.IRoutes, usageIde
 			writeSubscriptionBillingError(c, "undo usage identity subscription billing renewal failed", err)
 			return
 		}
-		c.JSON(http.StatusOK, mapUsageIdentityResponse(row, clock()))
+		c.JSON(http.StatusOK, mapper.response(row, clock()))
 	}))
 }
 

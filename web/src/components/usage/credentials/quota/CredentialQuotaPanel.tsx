@@ -48,7 +48,7 @@ export function CredentialQuotaPanel({ row, quotaUsageMode, timeZone, variant = 
   return (
     <div className={`${styles.credentialQuotaPanel} ${compact ? styles.credentialQuotaCompact : ''}`.trim()} data-credential-quota-variant={variant}>
       {items.length > 0 && <div className={styles.credentialQuotaBars}>
-        {/* 只有 canonical Antigravity 组提升为共享标题；其它 provider 继续沿用原始扁平 QuotaBar。 */}
+        {/* Canonical Antigravity groups and named plugin groups share a header; other rows remain flat. */}
         {items.map((item, index) => item.kind === 'group'
           ? <AntigravityQuotaGroup key={item.renderKey} compact={compact} tooltipEnabled={tooltipEnabled} group={item} quotaUsageMode={quotaUsageMode} timeZone={timeZone} />
           : <QuotaBar key={item.quota.key} tooltipEnabled={tooltipEnabled} fullWidth={compact && !item.tooltipAlignRight && items[index + 1]?.kind !== 'quota'} quota={item.quota} quotaUsageMode={quotaUsageMode} timeZone={timeZone} tooltipAlignRight={item.tooltipAlignRight} />)}

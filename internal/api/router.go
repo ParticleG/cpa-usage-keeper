@@ -173,7 +173,7 @@ func NewRouter(
 	registerUsageSessionsRoute(adminProtected, usageProvider, usageIdentityProvider, cpaAPIKeyProvider)
 	registerUsageEventImportRoute(adminProtected, usageEventImport)
 	registerUsageEventsLiveRoute(adminProtected, usageProvider, usageIdentityProvider, cpaAPIKeyProvider, usageEventsLive, costReadGate, authHandler, usageEventsLiveContext)
-	registerUsageIdentityRoutes(adminProtected, usageIdentityProvider)
+	registerUsageIdentityRoutes(adminProtected, usageIdentityProvider, quotaProvider)
 	registerErrorEventRoutes(adminProtected, errorEventProvider)
 	registerCredentialManagementRoutes(adminProtected, credentialsProvider)
 	registerCredentialStatusRoutes(adminProtected, credentialStatusProvider)

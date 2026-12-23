@@ -1,7 +1,9 @@
 package cpa
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -22,4 +24,28 @@ func (c *Client) FetchPluginQuota(ctx context.Context, provider, authIndex strin
 		err = fmt.Errorf("empty CPA plugin quota response")
 	}
 	return result, err
+}
+
+// FetchGenericPluginQuota requests only standard quota windows from a configured plugin.
+func (c *Client) FetchGenericPluginQuota(ctx context.Context, binding pluginquota.Binding, authIndex string) (*pluginquota.Response, error) {
+	id := binding.ID()
+	authIndex = strings.TrimSpace(authIndex)
+	if id == "" || authIndex == "" {
+		return nil, fmt.Errorf("invalid plugin quota binding or auth index")
+	}
+	result := &pluginquota.Response{Path: "/v8/management/plugins/" + id + "/quota"}
+	status, body, err := c.doManagementJSONPostRequest(ctx, result.Path, map[string]string{"auth_index": authIndex}, nil, "plugin quota")
+	result.StatusCode = status
+	if err != nil {
+		return result, fmt.Errorf("plugin quota request failed: path %s, status %d", result.Path, status)
+	}
+	var decoded struct {
+		Groups []pluginquota.Group `json:"groups"`
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' || json.Unmarshal(trimmed, &decoded) != nil {
+		return result, fmt.Errorf("invalid plugin quota response: path %s, status %d", result.Path, status)
+	}
+	result.Groups = decoded.Groups
+	return result, nil
 }

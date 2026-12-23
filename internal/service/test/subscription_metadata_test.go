@@ -21,7 +21,10 @@ func TestCredentialQuotaPluginFollowsMetadataSnapshot(t *testing.T) {
 		supported *bool
 		want      string
 	}{{"", nil, ""}, {plugin, new(true), plugin}, {plugin, new(false), ""}, {plugin, nil, plugin}, {"", nil, ""}} {
-		fetcher.setCredentials([]credentials.Credential{{AuthIndex: "z", Type: "zcode", Name: "test", QuotaPluginID: step.id, SupportsQuota: step.supported}})
+		fetcher.setCredentials([]credentials.Credential{
+			{AuthIndex: "z", Type: "zcode", Name: "test", QuotaPluginID: step.id, SupportsQuota: step.supported},
+			{AuthIndex: "p", Type: "external", Name: "plugin", QuotaPluginID: "custom", SupportsQuota: step.supported},
+		})
 		if err := syncer.SyncMetadata(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -31,6 +34,13 @@ func TestCredentialQuotaPluginFollowsMetadataSnapshot(t *testing.T) {
 		}
 		if id := identity.QuotaPluginID; (id == nil) != (step.want == "") || id != nil && *id != step.want {
 			t.Fatalf("unexpected quota capability for %+v: %+v", step, identity)
+		}
+		generic, err := repository.GetActiveCredentialUsageIdentityByAuthIndex(ctx, db, "p")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := step.supported != nil && *step.supported; (generic.QuotaPluginID != nil) != want {
+			t.Fatalf("generic plugin requires explicit capability: %+v", step)
 		}
 	}
 }

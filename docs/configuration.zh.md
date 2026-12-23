@@ -46,6 +46,9 @@ CPA + Keeper 联合部署模板也可从 `./keeper/.env` 读取配置；文件�
 | --- | --- | --- |
 | `QUOTA_REFRESH_WORKER_LIMIT` | `10` | 手动及定时刷新共用的最大并发数，上限 `100` |
 | `QUOTA_UPSTREAM_RESPONSES_ENABLED` | `false` | 缓存各凭证最近的原始限额响应，供浏览器 Network 面板排障；可能包含账号数据 |
+| `QUOTA_PLUGIN_PROVIDERS` | 空（禁用） | 逗号分隔的通用 `provider:plugin-id` 绑定，例如 `omp-gateway:omp-gateway-usage,other:other-id` |
+
+通用插件只展示标准限额窗口，不暴露订阅、汇总及原始上游响应。名称和 ID 必须是安全的路径片段，渠道不能重复，也不能覆盖内置渠道及其别名、`opencode-zen-free` 或已有 OMC 插件 ID。配置无效时服务不会启动。
 
 ## Redis 队列高级配置
 

@@ -16,8 +16,32 @@ var isolatedConfigEnvKeys = []string{
 	"BACKUP_ENABLED", "BACKUP_INTERVAL", "BACKUP_RETENTION_DAYS",
 	"REQUEST_TIMEOUT", "LOG_LEVEL", "LOG_FILE_ENABLED", "LOG_DIR", "LOG_RETENTION_DAYS",
 	"AUTH_ENABLED", "LOGIN_PASSWORD", "AUTH_SESSION_TTL", "TRUSTED_PROXY_CIDRS", "TZ", "TLS_ENABLED", "TLS_CERT_FILE", "TLS_KEY_FILE",
-	"TLS_SKIP_VERIFY", "QUOTA_REFRESH_WORKER_LIMIT", "QUOTA_UPSTREAM_RESPONSES_ENABLED",
+	"TLS_SKIP_VERIFY", "QUOTA_REFRESH_WORKER_LIMIT", "QUOTA_UPSTREAM_RESPONSES_ENABLED", "QUOTA_PLUGIN_PROVIDERS",
 	"AUTH_OIDC_ENABLED", "AUTH_OIDC_PROMPT_LOGIN", "AUTH_OIDC_ISSUER", "AUTH_OIDC_CLIENT_ID", "AUTH_OIDC_CLIENT_SECRET", "AUTH_OIDC_REDIRECT_URL", "AUTH_OIDC_ALLOWED_SUBJECTS", "AUTH_OIDC_ALLOWED_USERS",
+}
+
+func TestLoadQuotaPluginProviders(t *testing.T) {
+	isolateConfigEnv(t)
+	setRequiredConfig(t)
+	cfg, err := config.LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cfg.QuotaPluginProviders.Lookup("other"); ok {
+		t.Fatal("generic plugins enabled by default")
+	}
+	t.Setenv("QUOTA_PLUGIN_PROVIDERS", "other:other-id")
+	cfg, err = config.LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if binding, ok := cfg.QuotaPluginProviders.Lookup("other"); !ok || binding.ID() != "other-id" {
+		t.Fatalf("binding = %q, %v", binding.ID(), ok)
+	}
+	t.Setenv("QUOTA_PLUGIN_PROVIDERS", "codex:other-id")
+	if _, err := config.LoadFromEnv(); err == nil {
+		t.Fatal("accepted reserved provider")
+	}
 }
 
 func TestLoadOptionalAccessFlags(t *testing.T) {

@@ -338,6 +338,10 @@ function formatQuotaWindowCost(cost: number): string {
 }
 
 function quotaLabel(row: UsageQuotaRow, windowSeconds?: number): string | undefined {
+  // Generic plugin labels are supplied by CPA and must not be interpreted as known windows.
+  if (row.scope === 'plugin_window') {
+    return row.label?.trim() || 'Window'
+  }
   // 对已知窗口按秒数纠正标签；未知窗口不展示 Window 占位，避免误导用户。
   const label = row.label || row.metric || row.scope || row.key
   if (windowSeconds === FIVE_HOUR_WINDOW_SECONDS) {

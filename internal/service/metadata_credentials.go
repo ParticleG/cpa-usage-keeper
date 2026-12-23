@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"cpa-usage-keeper/internal/cpa/dto/credentials"
+	"cpa-usage-keeper/internal/cpa/dto/pluginquota"
 	"cpa-usage-keeper/internal/cpa/dto/response"
 	"cpa-usage-keeper/internal/entities"
 	"cpa-usage-keeper/internal/repository"
@@ -64,8 +65,9 @@ var credentialUsageIdentityExtensions = map[string]credentialUsageIdentityExtens
 func credentialUsageIdentity(file credentials.Credential) entities.UsageIdentity {
 	// identity 从所有 Credentials 共用字段开始构造。
 	identity := baseCredentialUsageIdentity(file)
-	// 仅保留 CPA 本次声明可用的限额插件；明确禁用优先于同时出现的 ID。
-	if file.SupportsQuota == nil || *file.SupportsQuota {
+	// 仅旧版专属渠道允许省略支持标志；通用插件必须由 CPA 明确声明可用。
+	legacy := file.SupportsQuota == nil && pluginquota.ID(strings.ToLower(strings.TrimSpace(file.Type))) != ""
+	if legacy || (file.SupportsQuota != nil && *file.SupportsQuota) {
 		identity.QuotaPluginID = stringValue(strings.TrimSpace(file.QuotaPluginID))
 	}
 	// type 只用于选择专属字段解析，原始 Type 字段仍保存在 identity。

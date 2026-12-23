@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"cpa-usage-keeper/internal/cpa"
+	"cpa-usage-keeper/internal/cpa/dto/pluginquota"
 	"cpa-usage-keeper/internal/oidc"
 	"github.com/joho/godotenv"
 	"github.com/sirupsen/logrus"
@@ -73,6 +74,8 @@ type Config struct {
 	QuotaRefreshWorkerLimit int
 	// QuotaUpstreamResponsesEnabled 控制是否缓存并返回限额查询的原始上游响应。
 	QuotaUpstreamResponsesEnabled bool
+	// QuotaPluginProviders 是显式启用的通用插件限额渠道。
+	QuotaPluginProviders pluginquota.Bindings
 	// WorkDir 是应用工作目录，数据库、日志和备份默认从这里派生。
 	WorkDir string
 	// SQLitePath 是 SQLite 数据库文件路径。
@@ -175,6 +178,10 @@ func Load(options LoadOptions) (*Config, error) {
 	quotaUpstreamResponsesEnabled, err := getBool("QUOTA_UPSTREAM_RESPONSES_ENABLED", false)
 	if err != nil {
 		return nil, err
+	}
+	quotaPluginProviders, err := pluginquota.ParseBindings(os.Getenv("QUOTA_PLUGIN_PROVIDERS"))
+	if err != nil {
+		return nil, fmt.Errorf("QUOTA_PLUGIN_PROVIDERS: %w", err)
 	}
 
 	requestTimeout, err := getDuration("REQUEST_TIMEOUT", 30*time.Second)
@@ -315,6 +322,7 @@ func Load(options LoadOptions) (*Config, error) {
 		MetadataSyncInterval:          MetadataSyncIntervalDefault,
 		QuotaRefreshWorkerLimit:       quotaRefreshWorkerLimit,
 		QuotaUpstreamResponsesEnabled: quotaUpstreamResponsesEnabled,
+		QuotaPluginProviders:          quotaPluginProviders,
 		WorkDir:                       workDir,
 		SQLitePath:                    filepath.Join(workDir, workDirDatabaseName),
 		BackupEnabled:                 backupEnabled,

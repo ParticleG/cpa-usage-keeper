@@ -111,7 +111,7 @@ func (s *Service) GetInspectionStatus(ctx context.Context) (InspectionStatus, er
 	// Total 先落定，后续 cached/unknown 都围绕这批身份计算。
 	// 插件能力未匹配时不会入队，也不作为可巡检账号计数。
 	identities = slices.DeleteFunc(identities, func(identity entities.UsageIdentity) bool {
-		supported := PluginQuotaSupported(identity)
+		supported := s.PluginQuotaSupported(identity)
 		return supported != nil && !*supported
 	})
 	status := InspectionStatus{Total: len(identities)}
@@ -148,7 +148,7 @@ func (s *Service) GetInspectionStatus(ctx context.Context) (InspectionStatus, er
 			continue
 		}
 		// completed/failed 的缓存才可能被转换成巡检最近结果。
-		result, ok := inspectionResultForTask(identity, task)
+		result, ok := s.inspectionResultForTask(identity, task)
 		if !ok {
 			// completed 但没有 quota、或其它无展示意义状态，仍交给 unknown 统计。
 			continue
@@ -267,7 +267,7 @@ func (s *Service) inspectionRoundCompletedLocked() bool {
 	return true
 }
 
-func inspectionResultForTask(identity entities.UsageIdentity, task *RefreshTaskRecord) (InspectionResult, bool) {
+func (s *Service) inspectionResultForTask(identity entities.UsageIdentity, task *RefreshTaskRecord) (InspectionResult, bool) {
 	// nil task 没有任何可读缓存，调用方会把该身份留给 unknown。
 	if task == nil {
 		return InspectionResult{}, false
@@ -293,7 +293,7 @@ func inspectionResultForTask(identity entities.UsageIdentity, task *RefreshTaskR
 			// completed 但缺 quota 是不可展示缓存，不能误报 normal。
 			return InspectionResult{}, false
 		}
-		if supported := PluginQuotaSupported(identity); supported != nil {
+		if supported := s.PluginQuotaSupported(identity); supported != nil {
 			result.Status = pluginInspection(normalizeIdentityType(identity.Type), task.Quota.Quota)
 			return result, result.Status != ""
 		}
@@ -307,7 +307,7 @@ func inspectionResultForTask(identity entities.UsageIdentity, task *RefreshTaskR
 		return result, true
 	case RefreshTaskStatusFailed:
 		// failed 只按 HTTP 状态细分 401/402，其余错误统一归到 other_failed。
-		if PluginQuotaSupported(identity) != nil {
+		if s.PluginQuotaSupported(identity) != nil {
 			// 这里的状态来自 CPA 管理接口，而非账号本身。
 			result.Status = InspectionResultStatusOtherFailed
 			return result, true

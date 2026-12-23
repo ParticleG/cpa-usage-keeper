@@ -337,6 +337,21 @@ describe('credentialViewModels', () => {
     })
   })
 
+  it('preserves generic plugin labels and zero remaining without known-window remapping', () => {
+    const quota: UsageQuotaRow[] = [
+      { key: 'plugin:0:0', scope: 'plugin_window', label: '5h', remainingFraction: 0.5 },
+      { key: 'plugin:0:1', scope: 'plugin_window', label: 'Weekly', remainingFraction: 0 },
+      { key: 'plugin:1:0', scope: 'plugin_window', label: 'Weekly Fable', remainingFraction: 0.25, window: { seconds: 18_000 } },
+      { key: 'plugin:1:1', scope: 'plugin_window', label: 'Window', remainingFraction: 1 },
+      { key: 'plugin:1:2', scope: 'plugin_window', remainingFraction: 0.1 },
+      { key: 'plugin:1:3', scope: 'plugin_window', label: 'rolling' },
+    ]
+    const [row] = buildCredentialRows([identity({ plugin_quota_supported: true })], new Map([['auth-1', quotaResponse('auth-1', quota)]]))
+    expect(row.displayQuotas.map(({ label, barPercent }) => [label, barPercent])).toEqual([
+      ['5h', 50], ['Weekly', 0], ['Weekly Fable', 25], ['Window', 100], ['Window', 10],
+    ])
+  })
+
   it('preserves Antigravity quota group metadata for provider-specific rendering', () => {
     const groupedQuota: UsageQuotaRow = {
       key: 'bucket.antigravity-gemini-models.gemini-5h',

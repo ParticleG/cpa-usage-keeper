@@ -130,9 +130,19 @@ type usageCredentialHealthBucket struct {
 	Rate      float64   `json:"rate"`
 }
 
-func registerUsageIdentityRoutes(router gin.IRoutes, usageIdentityProvider service.UsageIdentityProvider) {
+type identityMapper struct {
+	pluginQuotaSupported func(entities.UsageIdentity) *bool
+}
+
+func registerUsageIdentityRoutes(router gin.IRoutes, usageIdentityProvider service.UsageIdentityProvider, quotaProvider QuotaProvider) {
+	mapper := identityMapper{pluginQuotaSupported: quota.PluginQuotaSupported}
+	if provider, ok := quotaProvider.(interface {
+		PluginQuotaSupported(entities.UsageIdentity) *bool
+	}); ok {
+		mapper.pluginQuotaSupported = provider.PluginQuotaSupported
+	}
 	registerUsageIdentityModelsRoute(router, usageIdentityProvider)
-	registerUsageIdentitySubscriptionBillingRoutes(router, usageIdentityProvider)
+	registerUsageIdentitySubscriptionBillingRoutes(router, usageIdentityProvider, mapper)
 	clock := subscriptionBillingClock(usageIdentityProvider)
 	router.GET("/usage/identities/:id", func(c *gin.Context) {
 		reader, ok := usageIdentityProvider.(service.UsageIdentityReader)
@@ -154,7 +164,7 @@ func registerUsageIdentityRoutes(router gin.IRoutes, usageIdentityProvider servi
 			writeInternalError(c, "get usage identity failed", err)
 			return
 		}
-		c.JSON(http.StatusOK, mapUsageIdentityResponseWithHealth(detail.Identity, &detail.CredentialHealth, clock()))
+		c.JSON(http.StatusOK, mapper.withHealth(detail.Identity, &detail.CredentialHealth, clock()))
 	})
 	router.POST("/usage/identities/:id/stats/reset", func(c *gin.Context) {
 		resetter, ok := usageIdentityProvider.(service.UsageIdentityStatsResetter)
@@ -176,7 +186,7 @@ func registerUsageIdentityRoutes(router gin.IRoutes, usageIdentityProvider servi
 			writeInternalError(c, "reset usage identity stats failed", err)
 			return
 		}
-		c.JSON(http.StatusOK, mapUsageIdentityResponse(row, clock()))
+		c.JSON(http.StatusOK, mapper.response(row, clock()))
 	})
 	router.GET("/usage/identities/page", func(c *gin.Context) {
 		if usageIdentityProvider == nil {
@@ -203,7 +213,7 @@ func registerUsageIdentityRoutes(router gin.IRoutes, usageIdentityProvider servi
 			if index < len(result.CredentialHealth) {
 				health = &result.CredentialHealth[index]
 			}
-			response = append(response, mapUsageIdentityResponseWithHealth(item, health, now))
+			response = append(response, mapper.withHealth(item, health, now))
 		}
 		typeCounts := make([]usageIdentityTypeCount, 0, len(result.TypeCounts))
 		for _, item := range result.TypeCounts {
@@ -234,7 +244,7 @@ func registerUsageIdentityRoutes(router gin.IRoutes, usageIdentityProvider servi
 		response := make([]usageIdentityResponse, 0, len(items))
 		now := clock()
 		for _, item := range items {
-			response = append(response, mapUsageIdentityResponse(item, now))
+			response = append(response, mapper.response(item, now))
 		}
 		c.JSON(http.StatusOK, usageIdentitiesResponse{Identities: response})
 	})
@@ -266,7 +276,7 @@ func registerUsageIdentityRoutes(router gin.IRoutes, usageIdentityProvider servi
 			writeInternalError(c, "update usage identity alias failed", err)
 			return
 		}
-		c.JSON(http.StatusOK, mapUsageIdentityResponse(row, clock()))
+		c.JSON(http.StatusOK, mapper.response(row, clock()))
 	})
 }
 
@@ -334,11 +344,11 @@ func subscriptionBillingClock(provider service.UsageIdentityProvider) func() tim
 	return time.Now
 }
 
-func mapUsageIdentityResponse(item entities.UsageIdentity, now time.Time) usageIdentityResponse {
-	return mapUsageIdentityResponseWithHealth(item, nil, now)
+func (m identityMapper) response(item entities.UsageIdentity, now time.Time) usageIdentityResponse {
+	return m.withHealth(item, nil, now)
 }
 
-func mapUsageIdentityResponseWithHealth(item entities.UsageIdentity, health *service.UsageCredentialHealthSnapshot, now time.Time) usageIdentityResponse {
+func (m identityMapper) withHealth(item entities.UsageIdentity, health *service.UsageCredentialHealthSnapshot, now time.Time) usageIdentityResponse {
 	// AI Provider identity 是稳定 auth-index；响应不直接发布原始 LookupKey，OpenAI Compatibility 仅按 Issue #281 在 displayName 中保留脱敏 Key 片段。
 	var fileName *string
 	var filePath *string
@@ -373,7 +383,7 @@ func mapUsageIdentityResponseWithHealth(item entities.UsageIdentity, health *ser
 		UseSIWC:                    item.UseSIWC,
 		SIWCStatus:                 item.SIWCStatus,
 		SIWCExpiresAt:              item.SIWCExpiresAt,
-		PluginQuotaSupported:       quota.PluginQuotaSupported(item),
+		PluginQuotaSupported:       m.pluginQuotaSupported(item),
 		Subscription:               quota.ResolveIdentitySubscription(item),
 		ActiveStart:                item.ActiveStart,
 		ActiveUntil:                item.ActiveUntil,

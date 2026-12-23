@@ -30,12 +30,20 @@ func PluginQuotaSupported(identity entities.UsageIdentity) *bool {
 	return new(identity.QuotaPluginID != nil && *identity.QuotaPluginID == id)
 }
 
+// PluginQuotaSupported checks the same configured binding for display, inspection and refresh.
+func (s *Service) PluginQuotaSupported(identity entities.UsageIdentity) *bool {
+	if binding, ok := s.pluginBindings.Lookup(identity.Type); ok {
+		return new(s.registry.genericClient != nil && matchesGenericPlugin(identity, binding))
+	}
+	return PluginQuotaSupported(identity)
+}
+
 // ReconcilePluginQuotas 只在完整凭证快照提交后清除丢失能力的任务。
 // worker 写回前已有任务指针检查，删除后不会把旧额度重新放进缓存。
 func (s *Service) ReconcilePluginQuotas(identities []entities.UsageIdentity) {
 	available := make(map[string]string)
 	for _, identity := range identities {
-		if ok := PluginQuotaSupported(identity); ok != nil && *ok {
+		if ok := s.PluginQuotaSupported(identity); ok != nil && *ok {
 			available[strings.TrimSpace(identity.Identity)] = normalizeIdentityType(identity.Type)
 		}
 	}
@@ -43,7 +51,9 @@ func (s *Service) ReconcilePluginQuotas(identities []entities.UsageIdentity) {
 	defer s.refreshMu.Unlock()
 	for index, task := range s.refreshTasks {
 		provider := normalizeIdentityType(task.Type)
-		if pluginquota.ID(provider) != "" && available[index] != provider {
+		// Each configured type has one immutable plugin ID for the service lifetime.
+		_, generic := s.pluginBindings.Lookup(provider)
+		if (generic || pluginquota.ID(provider) != "") && available[index] != provider {
 			delete(s.refreshTasks, index)
 		}
 	}

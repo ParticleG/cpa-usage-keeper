@@ -3,12 +3,13 @@ package quota
 import "strings"
 
 type ProviderRegistry struct {
-	handlers map[string]ProviderHandler
+	handlers      map[string]ProviderHandler
+	genericClient genericPluginClient
 }
 
 func NewDefaultProviderRegistry(caller ManagementClient, configs ProviderConfigs) ProviderRegistry {
 	kimi := NewKimiProvider(caller, configs.Kimi, configs.KimiAI)
-	return NewProviderRegistry(map[string]ProviderHandler{
+	registry := NewProviderRegistry(map[string]ProviderHandler{
 		"antigravity": NewAntigravityProvider(caller, configs.Antigravity, configs.AntigravitySubscriptions),
 		"codex":       NewCodexProvider(caller, configs.Codex),
 		"gemini-cli":  NewGeminiCLIProvider(caller, configs.GeminiCLI, configs.GeminiCLICodeAssist),
@@ -25,6 +26,8 @@ func NewDefaultProviderRegistry(caller ManagementClient, configs ProviderConfigs
 		"trae":        pluginProvider{caller},
 		"xai":         NewXAIProvider(caller, configs.XAIWeekly, configs.XAIMonthly),
 	})
+	registry.genericClient, _ = caller.(genericPluginClient)
+	return registry
 }
 
 func NewProviderRegistry(handlers map[string]ProviderHandler) ProviderRegistry {
