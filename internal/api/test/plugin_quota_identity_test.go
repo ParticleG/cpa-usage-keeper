@@ -26,6 +26,12 @@ func TestUsageIdentitiesExposeConfiguredPluginAvailability(t *testing.T) {
 		{Identity: "wrong", Type: "external", AuthType: entities.UsageIdentityAuthTypeCredential, QuotaPluginID: new("other")},
 	}
 	router := NewRouter(nil, nil, nil, nil, AuthConfig{}, nil, "", OptionalProviders{UsageIdentity: identityMetadataStub{activeItems: items}, Quota: s})
+	for _, row := range items {
+		if supported := s.PluginQuotaSupported(row); supported == nil || *supported {
+			t.Fatalf("plugin available before credential sync: %s", row.Identity)
+		}
+	}
+	s.ReconcilePluginQuotas(items)
 	resp := serveAPIGet(router, "/api/v1/usage/identities")
 	var body struct {
 		Identities []struct {

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cpa-usage-keeper/internal/cpa/dto/pluginquota"
@@ -41,6 +42,9 @@ type Service struct {
 	db             *gorm.DB
 	registry       ProviderRegistry
 	pluginBindings pluginquota.Bindings
+	// Published only after a full credential sync commits. Persisted plugin IDs
+	// from older versions are not evidence that CPA advertised quota support.
+	syncedPluginTypes atomic.Pointer[map[string]string]
 	// quotaUpstreamResponsesEnabled 控制刷新任务是否把 CPA 转发的完整上游响应写入最新限额缓存。
 	quotaUpstreamResponsesEnabled bool
 
@@ -428,7 +432,7 @@ func (s *Service) check(ctx context.Context, request CheckRequest, beforeSubscri
 
 func (s *Service) resolveQuotaHandlerForIdentity(identity entities.UsageIdentity) (string, ProviderHandler, bool) {
 	if binding, configured := s.pluginBindings.Lookup(identity.Type); configured {
-		if !matchesGenericPlugin(identity, binding) || s.registry.genericClient == nil {
+		if !s.genericPluginSupported(identity, binding) {
 			return "", nil, false
 		}
 		return normalizeIdentityType(identity.Type), genericPluginProvider{s.registry.genericClient, binding}, true

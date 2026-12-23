@@ -48,6 +48,8 @@ Configure ordinary scheduled refresh in the Credentials inspection dialog. These
 | `QUOTA_UPSTREAM_RESPONSES_ENABLED` | `false` | Cache each credential's latest raw quota responses for browser Network debugging; may contain account data |
 | `QUOTA_PLUGIN_PROVIDERS` | Empty (disabled) | Comma-separated generic `provider:plugin-id` bindings, for example `omp-gateway:omp-gateway-usage,other:other-id` |
 
+After each restart, generic quota refresh stays disabled until a successful credential sync confirms `supports_quota: true` and the configured `quota_plugin_id` for that credential. A plugin ID saved by an older Keeper version is not sufficient.
+
 Generic plugins expose standard quota windows only; subscription and summary data and raw upstream responses are not exposed. Names and IDs must be safe path segments, providers must be unique, and built-in providers, their aliases, `opencode-zen-free`, and existing OMC plugin IDs cannot be overridden. Invalid configuration prevents startup.
 
 ## Redis Queue Advanced Settings

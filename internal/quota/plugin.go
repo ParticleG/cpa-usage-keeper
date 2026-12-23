@@ -33,9 +33,15 @@ func PluginQuotaSupported(identity entities.UsageIdentity) *bool {
 // PluginQuotaSupported checks the same configured binding for display, inspection and refresh.
 func (s *Service) PluginQuotaSupported(identity entities.UsageIdentity) *bool {
 	if binding, ok := s.pluginBindings.Lookup(identity.Type); ok {
-		return new(s.registry.genericClient != nil && matchesGenericPlugin(identity, binding))
+		return new(s.genericPluginSupported(identity, binding))
 	}
 	return PluginQuotaSupported(identity)
+}
+
+func (s *Service) genericPluginSupported(identity entities.UsageIdentity, binding pluginquota.Binding) bool {
+	snapshot := s.syncedPluginTypes.Load()
+	return snapshot != nil && s.registry.genericClient != nil && matchesGenericPlugin(identity, binding) &&
+		(*snapshot)[strings.TrimSpace(identity.Identity)] == normalizeIdentityType(identity.Type)
 }
 
 // ReconcilePluginQuotas 只在完整凭证快照提交后清除丢失能力的任务。
@@ -43,12 +49,19 @@ func (s *Service) PluginQuotaSupported(identity entities.UsageIdentity) *bool {
 func (s *Service) ReconcilePluginQuotas(identities []entities.UsageIdentity) {
 	available := make(map[string]string)
 	for _, identity := range identities {
-		if ok := s.PluginQuotaSupported(identity); ok != nil && *ok {
-			available[strings.TrimSpace(identity.Identity)] = normalizeIdentityType(identity.Type)
+		// Build from the newly committed snapshot, never from the previous capability set.
+		if binding, generic := s.pluginBindings.Lookup(identity.Type); generic {
+			if !matchesGenericPlugin(identity, binding) {
+				continue
+			}
+		} else if ok := PluginQuotaSupported(identity); ok == nil || !*ok {
+			continue
 		}
+		available[strings.TrimSpace(identity.Identity)] = normalizeIdentityType(identity.Type)
 	}
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
+	s.syncedPluginTypes.Store(&available)
 	for index, task := range s.refreshTasks {
 		provider := normalizeIdentityType(task.Type)
 		// Each configured type has one immutable plugin ID for the service lifetime.

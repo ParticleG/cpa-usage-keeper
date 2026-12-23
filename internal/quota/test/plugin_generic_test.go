@@ -32,6 +32,7 @@ func genericQuotaService(t *testing.T, mapping string, serve http.HandlerFunc, i
 		QuotaPluginProviders: bindings, QuotaUpstreamResponsesEnabled: true,
 	})
 	s.SetRefreshContext(t.Context())
+	s.ReconcilePluginQuotas(identities)
 	t.Cleanup(s.StopRefreshTasks)
 	setRefreshCooldown(s, func(time.Duration) {})
 	return s
@@ -79,6 +80,10 @@ func TestGenericPluginRefreshAndCapabilityLoss(t *testing.T) {
 	s.ReconcilePluginQuotas([]entities.UsageIdentity{identity})
 	if _, err := s.GetRefreshTaskByAuthIndex(t.Context(), identity.Identity); !errors.Is(err, ErrTaskNotFound) {
 		t.Fatalf("stale plugin result: %v", err)
+	}
+	// Even a reader holding the old matching database row cannot revive the capability.
+	if _, err := s.Check(t.Context(), CheckRequest{AuthIndex: identity.Identity}); !errors.Is(err, ErrUnsupportedType) {
+		t.Fatalf("stale binding was still authorized: %v", err)
 	}
 }
 
