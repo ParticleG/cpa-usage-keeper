@@ -221,7 +221,11 @@ func (s *Service) Refresh(ctx context.Context, request RefreshRequest) (RefreshR
 		} else {
 			// ensureRefreshTask 负责在锁内检查 queued/running 并创建新的 queued 任务。
 			task, created := s.ensureRefreshTaskWithIdentity(authIndex, request.Source, identity)
-			// created 为 false 表示同一 auth_index 已经 queued/running，不能重复入队。
+			if task == nil {
+				// 身份校验与入队之间，凭据同步已切换渠道或撤销能力。
+				skippedUnsupported++
+				continue
+			}
 			if !created {
 				// duplicate 表示已有任务会产出结果，当前请求不再创建第二个任务。
 				response.Rejected = append(response.Rejected, RefreshRejectedAuthIndex{AuthIndex: authIndex, Error: "duplicate"})
@@ -332,7 +336,7 @@ func (s *Service) ensureRefreshTaskWithIdentityAtGeneration(authIndex string, so
 	s.refreshMu.Lock()
 	// 函数退出时释放锁，确保创建任务和重复检查是原子操作。
 	defer s.refreshMu.Unlock()
-	if expectedGeneration != nil && s.cacheGeneration != *expectedGeneration {
+	if (expectedGeneration != nil && s.cacheGeneration != *expectedGeneration) || !s.pluginTaskMatches(authIndex, identity.Type) {
 		return nil, false
 	}
 	// 如果同一个 auth_index 已经 queued/running，就复用现有记录并告知调用方未创建。

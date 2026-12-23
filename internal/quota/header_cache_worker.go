@@ -848,7 +848,7 @@ func (s *Service) mergeUsageHeaderQuotaCache(authIndex string, response CheckRes
 	s.refreshMu.Lock()
 	// 函数退出时释放锁。
 	defer s.refreshMu.Unlock()
-	if generation != s.cacheGeneration {
+	if generation != s.cacheGeneration || !s.pluginTaskMatches(authIndex, identity.Type) {
 		return false
 	}
 	// 读取当前 auth_index 已有任务或 cache，用于防覆盖和合并。

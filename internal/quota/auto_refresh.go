@@ -130,10 +130,14 @@ func (s *Service) queueCredentialRefreshRound(ctx context.Context, now time.Time
 			summary.queued++
 			summary.queuedTasks = append(summary.queuedTasks, task)
 			summary.roundAuthIndexes = append(summary.roundAuthIndexes, task.AuthIndex)
-		} else if task == nil && options.expectedGeneration != nil {
-			summary.invalidated = true
-			return summary, nil
-		} else if task != nil {
+		} else if task == nil {
+			if options.expectedGeneration != nil && s.quotaCacheGeneration() != *options.expectedGeneration {
+				summary.invalidated = true
+				return summary, nil
+			}
+			// 只有这条凭据的渠道发生变化，其余已入队的任务仍需派发。
+			summary.skippedUnsupported++
+		} else {
 			// 状态和来源在 refreshMu 内重读，避免清理/worker 同时改变 task 时锁外竞态。
 			if activeSource, active := s.refreshTaskActiveSource(task); active {
 				summary.skippedRunning++

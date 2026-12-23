@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -84,6 +86,81 @@ func TestGenericPluginRefreshAndCapabilityLoss(t *testing.T) {
 	// Even a reader holding the old matching database row cannot revive the capability.
 	if _, err := s.Check(t.Context(), CheckRequest{AuthIndex: identity.Identity}); !errors.Is(err, ErrUnsupportedType) {
 		t.Fatalf("stale binding was still authorized: %v", err)
+	}
+}
+
+func TestGenericPluginReplacesBuiltinTasks(t *testing.T) {
+	for _, state := range []RefreshTaskStatus{RefreshTaskStatusQueued, RefreshTaskStatusFailed, RefreshTaskStatusCompleted} {
+		t.Run(string(state), func(t *testing.T) {
+			ctx := t.Context()
+			db := openQuotaTestDatabase(t)
+			const index = "shared"
+			seedUsageIdentity(t, db, entities.UsageIdentity{Identity: index, Type: "codex", AuthType: entities.UsageIdentityAuthTypeCredential})
+			bindings, err := pluginquota.ParseBindings("external:external-quota")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v8/management/plugins/external-quota/quota" {
+					t.Errorf("unexpected endpoint: %s", r.URL.Path)
+				}
+				calls.Add(1)
+				fmt.Fprint(w, `{"groups":[{"buckets":[{"window":"weekly","remainingFraction":0.5}]}]}`)
+			}))
+			t.Cleanup(srv.Close)
+			s := NewServiceWithOptions(db, cpa.NewClient(srv.URL, "test", time.Second, false), ServiceOptions{
+				QuotaPluginProviders: bindings, RefreshWorkerLimit: 1,
+			})
+			s.SetRefreshContext(ctx)
+			t.Cleanup(s.StopRefreshTasks)
+			setRefreshCooldown(s, func(time.Duration) {})
+
+			release := sync.OnceFunc(occupyRefreshWorkerToken(s))
+			t.Cleanup(release)
+			switch state {
+			case RefreshTaskStatusQueued:
+				if result := queueManualQuotaRefresh(t, s, index); result.Accepted != 1 {
+					t.Fatalf("built-in refresh not queued: %+v", result)
+				}
+			case RefreshTaskStatusFailed:
+				setRefreshTask(s, index, &RefreshTaskRecord{AuthIndex: index, Type: "codex", Status: state,
+					HTTPStatusCode: new(http.StatusUnauthorized), ExpiresAt: time.Now().Add(RefreshErrorCacheTTL)})
+			case RefreshTaskStatusCompleted:
+				setRefreshTask(s, index, &RefreshTaskRecord{AuthIndex: index, Type: "codex", Status: state,
+					Quota: &CheckResponse{ID: index, Quota: []QuotaRow{{Key: "old"}}}})
+			}
+
+			next := entities.UsageIdentity{Identity: index, Type: "external", AuthType: entities.UsageIdentityAuthTypeCredential, QuotaPluginID: new("external-quota")}
+			if err := db.Model(&entities.UsageIdentity{}).Where("identity = ?", index).Updates(next).Error; err != nil {
+				t.Fatal(err)
+			}
+			s.ReconcilePluginQuotas([]entities.UsageIdentity{next})
+			release()
+			s.WaitRefreshTasks()
+			if _, err := s.GetRefreshTaskByAuthIndex(ctx, index); !errors.Is(err, ErrTaskNotFound) || calls.Load() != 0 {
+				t.Fatalf("built-in task survived provider change: err=%v calls=%d", err, calls.Load())
+			}
+			status, err := s.GetInspectionStatus(ctx)
+			if err != nil || status.Unknown != 1 || status.OtherFailed != 0 {
+				t.Fatalf("old task affected inspection: %+v, %v", status, err)
+			}
+			if err := s.RunAutoRefresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			waitForRefreshTask(t, s, index, RefreshTaskStatusCompleted)
+			cache, err := s.GetCachedQuota(ctx, CacheRequest{AuthIndexes: []string{index}})
+			if err != nil || calls.Load() != 1 || len(cache.Items) != 1 || cache.Items[0].Quota == nil ||
+				len(cache.Items[0].Quota.Quota) != 1 || cache.Items[0].Quota.Quota[0].Label != "weekly" {
+				t.Fatalf("scheduled refresh did not replace old quota: %+v, %v", cache, err)
+			}
+			next.QuotaPluginID = nil
+			s.ReconcilePluginQuotas([]entities.UsageIdentity{next})
+			cache, err = s.GetCachedQuota(ctx, CacheRequest{AuthIndexes: []string{index}})
+			if err != nil || len(cache.Items) != 0 {
+				t.Fatalf("revoked quota remained cached: %+v, %v", cache, err)
+			}
+		})
 	}
 }
 

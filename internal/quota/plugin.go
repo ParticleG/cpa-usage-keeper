@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 
 	"cpa-usage-keeper/internal/cpa/dto/pluginquota"
@@ -44,29 +45,48 @@ func (s *Service) genericPluginSupported(identity entities.UsageIdentity, bindin
 		(*snapshot)[strings.TrimSpace(identity.Identity)] == normalizeIdentityType(identity.Type)
 }
 
+// pluginTaskMatches 在 refreshMu 内复验任务归属，包括同步前读取、同步后才入队或发布的旧凭据。
+func (s *Service) pluginTaskMatches(index, identityType string) bool {
+	snapshot := s.syncedPluginTypes.Load()
+	if snapshot == nil {
+		return true
+	}
+	provider := normalizeIdentityType(identityType)
+	if current, plugin := (*snapshot)[index]; plugin {
+		return current != "" && current == provider
+	}
+	_, generic := s.pluginBindings.Lookup(provider)
+	return !generic && pluginquota.ID(provider) == ""
+}
+
 // ReconcilePluginQuotas 只在完整凭证快照提交后清除丢失能力的任务。
 // worker 写回前已有任务指针检查，删除后不会把旧额度重新放进缓存。
 func (s *Service) ReconcilePluginQuotas(identities []entities.UsageIdentity) {
-	available := make(map[string]string)
-	for _, identity := range identities {
-		// Build from the newly committed snapshot, never from the previous capability set.
+	// 与 repository.normalizeUsageIdentities 一致：去空白后首条生效。
+	// 倒序覆盖无需再建 seen 表，首条不具备能力时也不能采纳后面的重复项。
+	plugins := make(map[string]string)
+	for _, identity := range slices.Backward(identities) {
+		index := strings.TrimSpace(identity.Identity)
+		if index == "" {
+			continue
+		}
 		if binding, generic := s.pluginBindings.Lookup(identity.Type); generic {
+			// 空值表示索引已切到通用插件，但尚不可刷新，旧内置渠道也不能继续写缓存。
 			if !matchesGenericPlugin(identity, binding) {
+				plugins[index] = ""
 				continue
 			}
 		} else if ok := PluginQuotaSupported(identity); ok == nil || !*ok {
+			delete(plugins, index)
 			continue
 		}
-		available[strings.TrimSpace(identity.Identity)] = normalizeIdentityType(identity.Type)
+		plugins[index] = normalizeIdentityType(identity.Type)
 	}
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
-	s.syncedPluginTypes.Store(&available)
+	s.syncedPluginTypes.Store(&plugins)
 	for index, task := range s.refreshTasks {
-		provider := normalizeIdentityType(task.Type)
-		// Each configured type has one immutable plugin ID for the service lifetime.
-		_, generic := s.pluginBindings.Lookup(provider)
-		if (generic || pluginquota.ID(provider) != "") && available[index] != provider {
+		if !s.pluginTaskMatches(index, task.Type) {
 			delete(s.refreshTasks, index)
 		}
 	}

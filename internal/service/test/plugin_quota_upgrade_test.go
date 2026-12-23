@@ -18,6 +18,56 @@ import (
 	"cpa-usage-keeper/internal/service"
 )
 
+func TestGenericPluginQuotaUsesFirstSyncedAuthIndex(t *testing.T) {
+	ctx := t.Context()
+	db := openMetadataTestDatabase(t, "duplicate-plugin.db")
+	bindings, err := pluginquota.ParseBindings("external:first-quota,other:second-quota")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v8/management/plugins/first-quota/quota" {
+			t.Errorf("duplicate selected the wrong plugin: %s", r.URL.Path)
+		}
+		fmt.Fprint(w, `{"groups":[{"buckets":[{"window":"weekly","remainingFraction":0.75}]}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	quotas := quota.NewServiceWithOptions(db, cpa.NewClient(srv.URL, "test", time.Second, false), quota.ServiceOptions{QuotaPluginProviders: bindings})
+	t.Cleanup(quotas.StopRefreshTasks)
+	fetcher := newMetadataTestFetcher()
+	syncer := service.NewSyncServiceWithOptions(db, service.SyncServiceOptions{
+		BaseURL: srv.URL, MetadataFetcher: fetcher, OnCredentialsSynced: quotas.ReconcilePluginQuotas,
+	})
+	first := credentials.Credential{AuthIndex: " shared ", Name: "first.json", Type: "external", QuotaPluginID: "first-quota", SupportsQuota: new(true)}
+	second := credentials.Credential{AuthIndex: "shared", Name: "second.json", Type: "other", QuotaPluginID: "second-quota", SupportsQuota: new(true)}
+	syncFiles := func() {
+		t.Helper()
+		fetcher.setCredentials([]credentials.Credential{first, second})
+		if err := syncer.SyncMetadata(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	syncFiles()
+	request := quota.CheckRequest{AuthIndex: "shared"}
+	result, err := quotas.Check(ctx, request)
+	if err != nil || len(result.Quota) != 1 || result.Quota[0].Label != "weekly" {
+		t.Fatalf("first credential was not refreshable: %+v, %v", result, err)
+	}
+	original, err := repository.GetActiveCredentialUsageIdentityByAuthIndex(ctx, db, request.AuthIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.SupportsQuota = new(false)
+	second.Type, second.QuotaPluginID = first.Type, first.QuotaPluginID
+	syncFiles()
+	if supported := quotas.PluginQuotaSupported(original); supported == nil || *supported {
+		t.Fatal("later duplicate restored the revoked capability for a stale reader")
+	}
+	if _, err := quotas.Check(ctx, request); !errors.Is(err, quota.ErrUnsupportedType) {
+		t.Fatalf("unsupported first credential overridden by duplicate: %v", err)
+	}
+}
+
 func TestGenericPluginQuotaUpgradeRequiresSuccessfulCredentialSync(t *testing.T) {
 	ctx := t.Context()
 	db := openMetadataTestDatabase(t, "legacy-plugin.db")
