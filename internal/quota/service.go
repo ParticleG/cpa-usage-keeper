@@ -44,7 +44,7 @@ type Service struct {
 	pluginBindings pluginquota.Bindings
 	// Published only after a full credential sync commits. Persisted plugin IDs
 	// from older versions are not evidence that CPA advertised quota support.
-	syncedPluginTypes atomic.Pointer[map[string]string]
+	syncedPlugins atomic.Pointer[map[string]syncedPlugin]
 	// quotaUpstreamResponsesEnabled 控制刷新任务是否把 CPA 转发的完整上游响应写入最新限额缓存。
 	quotaUpstreamResponsesEnabled bool
 

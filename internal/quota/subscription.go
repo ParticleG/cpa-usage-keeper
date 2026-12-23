@@ -47,7 +47,8 @@ func ResolveIdentitySubscription(identity entities.UsageIdentity) *SubscriptionI
 		return nil
 	}
 	provider := firstNonEmpty(normalizeIdentityType(identity.Type), normalizeIdentityType(identity.Provider))
-	if plan := subscriptionField(identity.SubscriptionPlan); plan != "" {
+	// 旧库可能已在切换渠道后保留了前一渠道的套餐。只有能产生套餐的渠道才可回退。
+	if plan := subscriptionField(identity.SubscriptionPlan); plan != "" && subscriptionResolvers[provider] != nil {
 		// 套餐规范化统一收敛在 NormalizeSubscription 写入口；读库层原样透传已存值（仅对 Codex 保持别名归一化）。
 		subscription := &SubscriptionInfo{Provider: provider, Plan: plan}
 		if provider == "codex" {

@@ -20,10 +20,10 @@ type genericPluginProvider struct {
 	binding pluginquota.Binding
 }
 
+// CPA 即使在凭据停用期间也可以声明插件能力；能否刷新另看当前本地状态。
 func matchesGenericPlugin(identity entities.UsageIdentity, binding pluginquota.Binding) bool {
 	return identity.AuthType == entities.UsageIdentityAuthTypeCredential && !identity.IsDeleted &&
-		(identity.Disabled == nil || !*identity.Disabled) && strings.TrimSpace(identity.Identity) != "" &&
-		identity.QuotaPluginID != nil && *identity.QuotaPluginID == binding.ID()
+		strings.TrimSpace(identity.Identity) != "" && identity.QuotaPluginID != nil && *identity.QuotaPluginID == binding.ID()
 }
 
 // Generic windows are display-only. They do not imply a plan, account-level

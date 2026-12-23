@@ -41,7 +41,8 @@ func genericQuotaService(t *testing.T, mapping string, serve http.HandlerFunc, i
 }
 
 func TestGenericPluginRefreshAndCapabilityLoss(t *testing.T) {
-	identity := entities.UsageIdentity{AuthType: entities.UsageIdentityAuthTypeCredential, Identity: "gateway", Type: "omp-gateway", QuotaPluginID: new("omp-gateway-usage")}
+	identity := entities.UsageIdentity{AuthType: entities.UsageIdentityAuthTypeCredential, Identity: "gateway", Type: "omp-gateway",
+		QuotaPluginID: new("omp-gateway-usage"), SubscriptionPlan: new("pro-20x"), SubscriptionTierName: new("old tier")}
 	s := genericQuotaService(t, "omp-gateway:omp-gateway-usage", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v8/management/plugins/omp-gateway-usage/quota" || r.Method != http.MethodPost {
 			t.Errorf("unexpected endpoint: %s %s", r.Method, r.URL.Path)
@@ -74,8 +75,9 @@ func TestGenericPluginRefreshAndCapabilityLoss(t *testing.T) {
 		t.Fatalf("model quota must not classify account: %+v, %v", status, err)
 	}
 	cache, err := s.GetCachedQuota(t.Context(), CacheRequest{AuthIndexes: []string{identity.Identity}})
-	if err != nil || len(cache.Items) != 1 || cache.Items[0].Quota.Quota[2].Label != "Claude 7 Day (Fable)" {
-		t.Fatalf("missing model-specific label: %+v, %v", cache, err)
+	if err != nil || len(cache.Items) != 1 || cache.Items[0].Quota == nil || cache.Items[0].Quota.Subscription != nil ||
+		len(cache.Items[0].Quota.Quota) != 4 || cache.Items[0].Quota.Quota[2].Label != "Claude 7 Day (Fable)" {
+		t.Fatalf("unexpected cached plugin quota: %+v, %v", cache, err)
 	}
 	assertGenericDiagnostics(t, task, cache, http.StatusOK)
 	identity.QuotaPluginID = new("different-plugin")

@@ -1000,9 +1000,10 @@ func usageIdentityMetadataDiff(existing, incoming entities.UsageIdentity) map[st
 	}
 	oldAccountID := trimOptionalString(existing.AccountID)
 	if incoming.AuthType == entities.UsageIdentityAuthTypeCredential &&
-		((oldAccountID != nil && incoming.AccountID != nil && *oldAccountID != *incoming.AccountID) ||
+		(!strings.EqualFold(strings.TrimSpace(existing.Type), incoming.Type) ||
+			(oldAccountID != nil && incoming.AccountID != nil && *oldAccountID != *incoming.AccountID) ||
 			(strings.TrimSpace(existing.Name) != "" && incoming.Name != "" && strings.TrimSpace(existing.Name) != incoming.Name)) {
-		// 同一个 auth_index 换号时清除上一个账号的官方套餐。
+		// 同一 auth_index 换号或切换渠道时只清除官方套餐，不动本地计费设置。
 		fields["subscription_plan"] = nil
 		fields["subscription_tier_id"] = nil
 		fields["subscription_tier_name"] = nil

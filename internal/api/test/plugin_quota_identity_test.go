@@ -21,7 +21,7 @@ func TestUsageIdentitiesExposeConfiguredPluginAvailability(t *testing.T) {
 	s := quota.NewServiceWithOptions(nil, cpa.NewClient("http://localhost", "test", time.Second, false), quota.ServiceOptions{QuotaPluginProviders: bindings})
 	t.Cleanup(s.StopRefreshTasks)
 	items := []entities.UsageIdentity{
-		{Identity: "matched", Type: "external", AuthType: entities.UsageIdentityAuthTypeCredential, QuotaPluginID: new("trusted-quota")},
+		{Identity: "matched", Type: "external", AuthType: entities.UsageIdentityAuthTypeCredential, QuotaPluginID: new("trusted-quota"), SubscriptionPlan: new("pro-20x")},
 		{Identity: "lost", Type: "external", AuthType: entities.UsageIdentityAuthTypeCredential},
 		{Identity: "wrong", Type: "external", AuthType: entities.UsageIdentityAuthTypeCredential, QuotaPluginID: new("other")},
 	}
@@ -35,14 +35,18 @@ func TestUsageIdentitiesExposeConfiguredPluginAvailability(t *testing.T) {
 	resp := serveAPIGet(router, "/api/v1/usage/identities")
 	var body struct {
 		Identities []struct {
-			Identity  string `json:"identity"`
-			Supported *bool  `json:"plugin_quota_supported"`
+			Identity     string                  `json:"identity"`
+			Supported    *bool                   `json:"plugin_quota_supported"`
+			Subscription *quota.SubscriptionInfo `json:"subscription"`
 		} `json:"identities"`
 	}
 	if resp.Code != http.StatusOK || json.Unmarshal(resp.Body.Bytes(), &body) != nil || len(body.Identities) != len(items) {
 		t.Fatalf("unexpected credential list: %s", resp.Body)
 	}
 	for _, row := range body.Identities {
+		if row.Subscription != nil {
+			t.Fatalf("generic credential inherited an old plan: %+v", row)
+		}
 		if row.Supported == nil || *row.Supported != (row.Identity == "matched") {
 			t.Fatalf("incorrect plugin availability: %+v", row)
 		}
